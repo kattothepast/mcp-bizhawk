@@ -10,7 +10,9 @@ import {
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { BizhawkServer } from "./bizhawk.js";
 import { getLayoutsDir, loadLayouts, resolveLayoutGroup } from "./layouts.js";
+import { formatPatternResult, parseBytePattern } from "./pattern.js";
 import { defaultSymbols, SymbolTable } from "./symbols.js";
+import { buildWaitForParams, WAIT_OPS, WAIT_WIDTHS } from "./wait-for.js";
 
 export const MAX_IMAGE_BYTES = 1_572_864;
 
@@ -806,6 +808,54 @@ const TOOLS: Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "bizhawk_scan_pattern",
+    description:
+      "Scan a memory domain for an IDA/Cheat-Engine-style byte pattern (AOB) with full-byte ('??'/'?') and nibble ('?F'/'A?') wildcards (1..256 bytes, not all-wildcard). Complements scalar bizhawk_search_memory. Annotates matches with loaded WLA-DX symbols when present.",
+    inputSchema: {
+      type: "object",
+      required: ["pattern"],
+      properties: {
+        pattern: { type: "string", description: "Hex byte pattern with optional wildcards (e.g. 'A9 00 8D ?? ?F' or 'A9008D????')." },
+        domain: { type: "string", description: "Memory domain to scan (defaults to active domain)." },
+        start: { type: "integer", minimum: 0, default: 0, description: "0-based start offset in the domain (default 0)." },
+        length: { type: "integer", minimum: 1, description: "Number of bytes to scan (defaults to remainder of domain)." },
+        max_results: { type: "integer", minimum: 1, maximum: 5000, default: 200, description: "Max matching addresses to return (1..5000, default 200)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bizhawk_wait_for",
+    description:
+      "Step frames up to max_frames (optionally holding controller buttons) until a raw memory address or layout field satisfies a condition (eq, ne, gt, lt, gte, lte, changed, bit_set, bit_clear) or a pause_on_hit breakpoint pauses execution. Preserves paused state when done.",
+    inputSchema: {
+      type: "object",
+      required: ["op", "max_frames"],
+      properties: {
+        address: { type: "integer", minimum: 0, description: "Raw 0-based memory address (mutually exclusive with layout/group/field)." },
+        domain: { type: "string", description: "Memory domain for raw address (defaults to active domain)." },
+        width: { type: "string", enum: [...WAIT_WIDTHS], default: "u8", description: "Read width for raw address (default u8)." },
+        layout: { type: "string", description: "Layout name (requires group and field; mutually exclusive with address)." },
+        group: { type: "string", description: "Group name inside the layout." },
+        field: { type: "string", description: "Field name inside the group." },
+        op: { type: "string", enum: [...WAIT_OPS], description: "Condition operator to evaluate." },
+        value: { type: "integer", minimum: 0, maximum: 4294967295, description: "Comparison target (required except for 'changed', or 'bit_set'/'bit_clear' when mask is set)." },
+        mask: { type: "integer", minimum: 0, maximum: 4294967295, description: "Optional bitmask applied before comparison (or mask for bit_set/bit_clear)." },
+        max_frames: { type: "integer", minimum: 1, maximum: 36000, description: "Maximum frames to advance (1..36000)." },
+        poll_interval: { type: "integer", minimum: 1, maximum: 60, default: 1, description: "Evaluate condition every N frames (1..60, default 1)." },
+        hold_buttons: {
+          oneOf: [
+            { type: "array", items: { type: "string" } },
+            { type: "object", additionalProperties: { type: "boolean" } },
+          ],
+          description: "Optional buttons to hold each frame (array of button names or { button: boolean } map).",
+        },
+        player: { type: "integer", minimum: 1, description: "Optional player/controller index (>= 1) for hold_buttons." },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 type ContentBlock =
@@ -1512,6 +1562,41 @@ export async function handleToolCall(
           paused?: boolean;
         }>("load_rom", { path: p.path });
         bh.setSystemId?.(r.system_id ?? null);
+        return ok(JSON.stringify(r));
+      }
+
+      case "bizhawk_scan_pattern": {
+        const parsed = parseBytePattern(p.pattern as string);
+        const params: Record<string, unknown> = {
+          bytes: parsed.bytes,
+          masks: parsed.masks,
+          ...dom(),
+        };
+        if (p.start !== undefined) params.start = p.start;
+        if (p.length !== undefined) params.length = p.length;
+        if (p.max_results !== undefined) params.max_results = p.max_results;
+        const r = await bh.call<{
+          addresses?: unknown;
+          count?: number;
+          scanned?: number;
+          domain?: string;
+          truncated?: boolean;
+        }>("scan_pattern", params);
+        return ok(formatPatternResult(r, symbols));
+      }
+
+      case "bizhawk_wait_for": {
+        const params = await buildWaitForParams(p, {
+          layoutsDir,
+          validButtons: VALID_BUTTONS,
+          getSystemId: async () => {
+            const cached = bh.getSystemId();
+            if (cached !== null) return cached;
+            const info = await bh.call<{ system_id?: string }>("get_info");
+            return info.system_id ?? null;
+          },
+        });
+        const r = await bh.call("wait_for", params as unknown as Record<string, unknown>);
         return ok(JSON.stringify(r));
       }
 

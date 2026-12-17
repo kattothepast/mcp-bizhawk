@@ -157,7 +157,8 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 - **Inline screenshots:** `bizhawk_screenshot` accepts an optional `path` (defaulting to the OS temp directory) and returns the PNG inline as an MCP image block (1.5 MiB / `1572864`-byte cap; oversize or missing files omit the image and report the reason).
 - **Scaled playback timeout:** `bizhawk_play_input_sequence` timeout scales as `max(10000, 1000 + frames * 50)` ms.
 - **On-disk memory layouts:** Shipped `layouts/template.json` and `layouts/alttpr.json` (groups: `core`, `link`, `vitals`, `items`, `equipment`, `progress`). Game knowledge stays out of the standing MCP tool list until requested.
-- **Debugging & RAM hunting:** Registers, disassembly, bus-level `exec`/`read`/`write` breakpoints with optional `value`/`mask`/`op` filters and 200-entry ring buffer, Lua-side memory snapshots/diff, and WLA-DX `.sym` symbol loading/annotation.
+- **Debugging & RAM hunting:** Registers, disassembly, bus-level `exec`/`read`/`write` breakpoints with optional `value`/`mask`/`op` filters and 200-entry ring buffer, Lua-side memory snapshots/diff, WLA-DX `.sym` symbol loading/annotation, AOB byte-pattern scanning with wildcards, and conditional frame stepping (`bizhawk_wait_for`).
+- **Lifecycle & graphics:** Fast in-memory savestates (up to 16 named slots, no disk I/O), SNES/NES PPU layer toggles, and in-place ROM switching with automatic state cleanup.
 - **On-demand agent skill:** [`docs/skills/bizhawk-alttpr/SKILL.md`](docs/skills/bizhawk-alttpr/SKILL.md) documents the low-token ALTTPR debugging workflow.
 
 ### Additional tools
@@ -175,10 +176,17 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_get_breakpoint_hits` | Read/drain recorded hit snapshots (`limit` 1–200, `clear` default `true`, symbol-annotated) |
 | `bizhawk_memory_snapshot` | `save` / `diff` / `list` / `delete` in-memory Lua RAM snapshots (`changed`/`increased`/`decreased`/`unchanged`) |
 | `bizhawk_symbols` | `load` / `clear` / `status` / `lookup` WLA-DX / Asar / RGBDS `.sym` labels |
+| `bizhawk_mem_state` | Fast in-memory savestates (`save` / `load` / `list` / `delete`, up to 16 named states, cleared on ROM load or script exit) |
+| `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
+| `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
+| `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when WLA-DX symbols are loaded |
+| `bizhawk_wait_for` | Step frames up to `max_frames` (optionally holding buttons) until a raw address or `layout`/`group`/`field` satisfies `eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `changed`, `bit_set`, or `bit_clear` (or a `pause_on_hit` breakpoint pauses execution) |
 
 ### BizHawk 2.11 SNES core note
 
-BizHawk 2.11 defaults SNES to **`Snes9x`**, which does **not** expose registers, disassembly, or memory callbacks. For debugging tools (`bizhawk_get_registers`, `bizhawk_disassemble`, `bizhawk_set_breakpoint`), switch **Config → Preferred Cores → SNES → `BSNESv115+`** before loading a ROM.
+BizHawk 2.11 defaults SNES to **`Snes9x`**, which does **not** expose registers, disassembly, or memory callbacks. For debugging tools (`bizhawk_get_registers`, `bizhawk_disassemble`, `bizhawk_set_breakpoint`), switch **Config → Preferred Cores → SNES → `BSNESv115+`** before loading a ROM. When `debug_supported` is `false`, `bizhawk_get_info` appends a core hint (`SNES` → `BSNESv115+`, `NES` → `NesHawk`).
+
+For `bizhawk_layers` on SNES in BizHawk 2.11, only the **`BSNES`** (v087) core implements `snes.setlayer_*`; **`BSNESv115+`** and **`Snes9x`** silently ignore it (the tool returns a `warning` when requested layers do not change).
 
 *(Note: BizHawk Lua callbacks capture exact `addr`, `val`, and `registers` at the hit instant, while `pause_on_hit` pauses at the **end of the current frame**.)*
 
@@ -187,7 +195,7 @@ BizHawk 2.11 defaults SNES to **`Snes9x`**, which does **not** expose registers,
 | Tool | Description |
 |------|-------------|
 | `bizhawk_ping` | Verify bridge connectivity (returns `pong`) |
-| `bizhawk_get_info` | ROM name, ROM hash, framecount, memory domains, capabilities |
+| `bizhawk_get_info` | ROM name, ROM hash, framecount, memory domains, capabilities, plus a core hint when `debug_supported` is `false` (`SNES` → `BSNESv115+`, `NES` → `NesHawk`) |
 | `bizhawk_list_memory_domains` | List available memory domains for the loaded core |
 | `bizhawk_read8` / `bizhawk_read16` / `bizhawk_read32` | Read u8 / u16-LE / u32-LE from memory |
 | `bizhawk_write8` / `bizhawk_write16` / `bizhawk_write32` | Write to memory |
@@ -249,15 +257,24 @@ If you're unsure, run a probe: `bizhawk_press_buttons {"A": true}` and watch the
 
 ```bash
 npm install
-npm run build    # compile TypeScript to dist/
-npm test         # run Node unit tests (no ROM or EmuHawk required)
-npm run dev      # tsc --watch — autobuilds on src/ changes
+npm run build      # compile TypeScript to dist/
+npm test           # run Node unit tests (no ROM or EmuHawk required)
+npm run test:live  # gated live smoke test against EmuHawk (skips when BIZHAWK_TEST_ROM is unset)
+npm run dev        # tsc --watch — autobuilds on src/ changes
 ```
 
-End-to-end smoke test (launches BizHawk, loads ROM + bridge, runs ping/get_info/list_memory_domains/read_range):
+`npm run test:live` runs `scripts/live-smoke.mjs`, generating a temporary BizHawk config, launching EmuHawk with `lua/bridge.lua`, and exercising `bizhawk_get_info`, `bizhawk_mem_state`, `bizhawk_layers`, `bizhawk_scan_pattern`, `bizhawk_wait_for`, and (optionally) `bizhawk_load_rom`. It skips cleanly with exit code `0` when `BIZHAWK_TEST_ROM` is unset or `BIZHAWK_EXE` is missing.
 
-```bash
-node .scratch/test-all.cjs "I:\path\to\your\rom.smc"
+| Env var | Default | Purpose |
+|---------|---------|---------|
+| `BIZHAWK_TEST_ROM` | *(unset)* | Required ROM path to run the live smoke test; skips cleanly when unset |
+| `BIZHAWK_EXE` | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Path to `EmuHawk.exe` |
+| `BIZHAWK_TEST_ROM_2` | *(unset)* | Optional second ROM path to exercise `bizhawk_load_rom` |
+| `BIZHAWK_SNES_CORE` | `BSNES` | SNES preferred core written to the temporary config |
+
+```powershell
+$env:BIZHAWK_TEST_ROM = "C:\path\to\rom.sfc"
+npm run test:live
 ```
 
 Set `DEBUG=1` to dump every RX/TX line.

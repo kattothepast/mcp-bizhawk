@@ -97,6 +97,9 @@ export class BizhawkServer {
     if (method === "play_input_sequence" && Array.isArray(params.frames)) {
       return computePlayInputTimeout(params.frames.length, this.timeoutMs);
     }
+    if (method === "wait_for" && typeof params.max_frames === "number") {
+      return computePlayInputTimeout(params.max_frames, this.timeoutMs);
+    }
     return this.timeoutMs;
   }
 

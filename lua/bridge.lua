@@ -498,6 +498,93 @@ local function cmd_search_memory(p)
     end)
 end
 
+local function cmd_scan_pattern(p)
+    local pbytes = p.bytes
+    local masks  = p.masks
+    if type(pbytes) ~= "table" or type(masks) ~= "table" then
+        error("bytes and masks must be tables")
+    end
+    local pat_len = #pbytes
+    if pat_len < 1 or pat_len > 256 then
+        error("pattern length must be between 1 and 256 (got " .. tostring(pat_len) .. ")")
+    end
+    if #masks ~= pat_len then
+        error(string.format("bytes and masks must have equal length (got %d and %d)", pat_len, #masks))
+    end
+
+    local pat = {}
+    local any_nonzero = false
+    for i = 1, pat_len do
+        local b = pbytes[i]
+        local m = masks[i]
+        if type(b) ~= "number" or b < 0 or b > 255 then
+            error(string.format("bytes[%d] must be a number in 0..255", i))
+        end
+        if type(m) ~= "number" or m < 0 or m > 255 then
+            error(string.format("masks[%d] must be a number in 0..255", i))
+        end
+        if m ~= 0 then any_nonzero = true end
+        pat[i] = b & m
+    end
+    if not any_nonzero then
+        error("masks must contain at least one non-zero entry")
+    end
+
+    local start = p.start or 0
+    if start < 0 then error("start must be >= 0") end
+
+    local length = p.length
+    if length == nil then
+        if not CAPS.memory_get_memorydomainsize then
+            error("no `length` given and memory.getmemorydomainsize is unavailable on this build — pass start+length to bound the scan")
+        end
+        local size = p.domain and memory.getmemorydomainsize(p.domain) or memory.getmemorydomainsize()
+        length = size - start
+    end
+    if length < pat_len then
+        error(string.format("scan length %d is smaller than pattern length %d", length, pat_len))
+    end
+
+    local have_bulk = CAPS.memory_read_bytes_as_array or CAPS.memory_readbyterange
+    local cap_bytes = have_bulk and SEARCH_BULK_CAP or SEARCH_LOOP_CAP
+    if length > cap_bytes then
+        error(string.format("scan length %d exceeds the per-call cap of %d bytes (%s) — narrow with start+length and chunk",
+            length, cap_bytes, have_bulk and "bulk read" or "no bulk-read API on this build"))
+    end
+
+    local cap = p.max_results or 200
+    if cap < 1 then cap = 1 elseif cap > SEARCH_RESULT_MAX then cap = SEARCH_RESULT_MAX end
+
+    return in_domain(p.domain, function()
+        local bytes = bulk_read_bytes(start, length)  -- 1-indexed, or nil
+        local matches, total = {}, 0
+        local o = 0
+        while o <= length - pat_len do
+            local ok = true
+            for i = 1, pat_len do
+                local b = bytes and bytes[o + i] or memory.read_u8(start + o + i - 1)
+                if (b & masks[i]) ~= pat[i] then
+                    ok = false
+                    break
+                end
+            end
+            if ok then
+                total = total + 1
+                if #matches < cap then matches[#matches + 1] = start + o end
+            end
+            o = o + 1
+        end
+        local dom_name = p.domain or (CAPS.memory_get_current_memorydomain and memory.getcurrentmemorydomain() or "")
+        return {
+            addresses = matches,
+            count     = total,
+            scanned   = length,
+            domain    = dom_name,
+            truncated = total > #matches,
+        }
+    end)
+end
+
 local function cmd_list_memory_domains(p)
     if not CAPS.memory_get_memorydomain_list then
         error("memory.getmemorydomainlist not available")
@@ -1442,6 +1529,117 @@ local function cmd_load_rom(p)
     }
 end
 
+-- ── Conditional stepping ────────────────────────────────────────────────────
+
+local function eval_wait_op(op, cur, initial, value, mask)
+    if op == "changed" then
+        return cur ~= initial
+    elseif op == "bit_set" then
+        local m = (mask ~= nil) and mask or value
+        if m == nil then error("wait_for op 'bit_set' requires mask or value") end
+        return (cur & m) == m
+    elseif op == "bit_clear" then
+        local m = (mask ~= nil) and mask or value
+        if m == nil then error("wait_for op 'bit_clear' requires mask or value") end
+        return (cur & m) == 0
+    elseif op == "eq" or op == "ne" or op == "gt" or op == "lt" or op == "gte" or op == "lte" then
+        if value == nil then error("wait_for op '" .. op .. "' requires value") end
+        if mask ~= nil then
+            cur = cur & mask
+            value = value & mask
+        end
+        if     op == "eq"  then return cur == value
+        elseif op == "ne"  then return cur ~= value
+        elseif op == "gt"  then return cur > value
+        elseif op == "lt"  then return cur < value
+        elseif op == "gte" then return cur >= value
+        else                    return cur <= value end
+    else
+        error("unknown wait_for op: " .. tostring(op))
+    end
+end
+
+local function cmd_wait_for(p)
+    if not CAPS.frameadvance then error("emu.frameadvance not available") end
+    if p.address == nil then error("address required") end
+    if p.op == nil then error("op required") end
+    local max_frames = p.max_frames
+    if type(max_frames) ~= "number" or max_frames < 1 or max_frames > 36000 then
+        error("max_frames must be a number in 1..36000")
+    end
+    local poll = p.poll_interval or 1
+    if type(poll) ~= "number" or poll < 1 or poll > 60 then
+        error("poll_interval must be a number in 1..60")
+    end
+    if p.hold_buttons ~= nil then
+        if not CAPS.joypad_set then error("joypad.set not available") end
+        if type(p.hold_buttons) ~= "table" then error("hold_buttons must be a table") end
+    end
+
+    local width = p.width or "u8"
+    local initial = read_memory_widthed(p.domain, p.address, width)
+
+    if p.op ~= "changed" and eval_wait_op(p.op, initial, initial, p.value, p.mask) then
+        return {
+            matched        = true,
+            reason         = "condition",
+            value          = initial,
+            initial_value  = initial,
+            frames_elapsed = 0,
+            frame          = CAPS.framecount and emu.framecount() or nil,
+        }
+    end
+
+    local was_paused = is_paused()
+    bp_paused_during_step = false
+    if was_paused and CAPS.unpause then do_unpause() end
+    local ok, res = pcall(function()
+        local last_val = initial
+        for f = 1, max_frames do
+            if p.hold_buttons then
+                joypad.set(p.hold_buttons, p.player or 1)
+            end
+            bp_paused_during_step = false
+            emu.frameadvance()
+            if bp_paused_during_step then
+                last_val = read_memory_widthed(p.domain, p.address, width)
+                return {
+                    matched        = false,
+                    reason         = "breakpoint",
+                    value          = last_val,
+                    initial_value  = initial,
+                    frames_elapsed = f,
+                    frame          = CAPS.framecount and emu.framecount() or nil,
+                }
+            end
+            if (f % poll == 0) or (f == max_frames) then
+                last_val = read_memory_widthed(p.domain, p.address, width)
+                if eval_wait_op(p.op, last_val, initial, p.value, p.mask) then
+                    return {
+                        matched        = true,
+                        reason         = "condition",
+                        value          = last_val,
+                        initial_value  = initial,
+                        frames_elapsed = f,
+                        frame          = CAPS.framecount and emu.framecount() or nil,
+                    }
+                end
+            end
+        end
+        return {
+            matched        = false,
+            reason         = "timeout",
+            value          = last_val,
+            initial_value  = initial,
+            frames_elapsed = max_frames,
+            frame          = CAPS.framecount and emu.framecount() or nil,
+        }
+    end)
+    if was_paused and CAPS.pause then do_pause() end
+    if not ok then error(res, 0) end
+    return res
+end
+
 -- ── Dispatch table ──────────────────────────────────────────────────────────
 
 local HANDLERS = {
@@ -1458,6 +1656,7 @@ local HANDLERS = {
     read_range           = cmd_read_range,
     write_range          = cmd_write_range,
     search_memory        = cmd_search_memory,
+    scan_pattern         = cmd_scan_pattern,
     list_memory_domains  = cmd_list_memory_domains,
     press_buttons        = cmd_press_buttons,
     press_buttons_multi  = cmd_press_buttons_multi,
@@ -1487,6 +1686,7 @@ local HANDLERS = {
     layers_get           = cmd_layers_get,
     layers_set           = cmd_layers_set,
     load_rom             = cmd_load_rom,
+    wait_for             = cmd_wait_for,
 }
 
 local function dispatch(cmd)
