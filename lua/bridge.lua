@@ -89,6 +89,18 @@ local CAPS = {
     -- gameinfo
     gameinfo_getromname = gameinfo and has(gameinfo, "getromname"),
     gameinfo_getromhash = gameinfo and has(gameinfo, "getromhash"),
+    -- debug (registers, disassembly, bus breakpoints)
+    getregisters        = emu and has(emu, "getregisters"),
+    getregister         = emu and has(emu, "getregister"),
+    setregister         = emu and has(emu, "setregister"),
+    totalexecutedcycles = emu and has(emu, "totalexecutedcycles"),
+    disassemble         = emu and has(emu, "disassemble"),
+    available_scopes    = event and has(event, "availableScopes"),
+    on_bus_exec         = event and (has(event, "on_bus_exec") or has(event, "onmemoryexecute")),
+    on_bus_read         = event and (has(event, "on_bus_read") or has(event, "onmemoryread")),
+    on_bus_write        = event and (has(event, "on_bus_write") or has(event, "onmemorywrite")),
+    unregisterbyid      = event and has(event, "unregisterbyid"),
+    onexit              = event and has(event, "onexit"),
 }
 
 -- ── Command handlers ────────────────────────────────────────────────────────
@@ -610,6 +622,340 @@ local function cmd_load_state(p)
     return { path = path }
 end
 
+-- ── Debug: registers, disassembly, breakpoints ─────────────────────────────
+
+local function to_array_1based(raw)
+    if not raw then return {} end
+    local out = {}
+    local i = raw[0] ~= nil and 0 or 1
+    while raw[i] ~= nil do
+        out[#out + 1] = raw[i]
+        i = i + 1
+    end
+    return out
+end
+
+local function available_scopes()
+    if not CAPS.available_scopes then return {} end
+    local ok, raw = pcall(event.availableScopes)
+    if not ok then return {} end
+    return to_array_1based(raw)
+end
+
+local function snapshot_registers()
+    local raw = emu.getregisters()
+    local out = {}
+    for k, v in pairs(raw) do
+        out[tostring(k)] = v
+    end
+    return out
+end
+
+local function sorted_keys(t)
+    local keys = {}
+    for k in pairs(t) do keys[#keys + 1] = k end
+    table.sort(keys)
+    return keys
+end
+
+local function cmd_get_registers(p)
+    if not CAPS.getregisters then error("emu.getregisters is not available on this core/build") end
+    local all = snapshot_registers()
+    local result_regs = all
+    if p.names ~= nil then
+        if type(p.names) ~= "table" then error("names must be an array of register names") end
+        result_regs = {}
+        local missing = {}
+        for _, name in ipairs(p.names) do
+            if all[name] == nil then
+                missing[#missing + 1] = tostring(name)
+            else
+                result_regs[name] = all[name]
+            end
+        end
+        if #missing > 0 then
+            error("unknown register(s): " .. table.concat(missing, ", ") ..
+                  " (available: " .. table.concat(sorted_keys(all), ", ") .. ")")
+        end
+    end
+    local cycles = nil
+    if CAPS.totalexecutedcycles then
+        local ok, c = pcall(emu.totalexecutedcycles)
+        if ok then cycles = c end
+    end
+    return { registers = result_regs, cycles = cycles }
+end
+
+local function cmd_set_register(p)
+    if not CAPS.setregister then error("emu.setregister is not available on this core/build") end
+    local name = assert(p.name, "name required")
+    local value = assert(p.value, "value required")
+    if type(value) ~= "number" or math.floor(value) ~= value then
+        error("value must be an integer")
+    end
+    if CAPS.getregisters then
+        local all = snapshot_registers()
+        if all[name] == nil then
+            error("unknown register: " .. tostring(name) ..
+                  " (available: " .. table.concat(sorted_keys(all), ", ") .. ")")
+        end
+    end
+    emu.setregister(name, value)
+    local new_val = value
+    if CAPS.getregister then
+        local ok, v = pcall(emu.getregister, name)
+        if ok and v ~= nil then new_val = v end
+    end
+    return { name = name, value = new_val }
+end
+
+local function disasm_one(pc, domain)
+    local ok, res
+    if domain ~= nil then
+        ok, res = pcall(emu.disassemble, pc, domain)
+    else
+        ok, res = pcall(emu.disassemble, pc)
+    end
+    if not ok then return nil, tostring(res) end
+    if res == nil then return nil, "returned nil" end
+    local text = res.disasm or res["disasm"]
+    local len  = res.length or res["length"] or 1
+    if type(len) ~= "number" or len <= 0 then len = 1 end
+    return { address = pc, disasm = tostring(text or ""), length = len }, nil
+end
+
+local function cmd_disassemble(p)
+    if not CAPS.disassemble then error("emu.disassemble is not available on this core/build") end
+    local address = assert(p.address, "address required")
+    if type(address) ~= "number" or address < 0 or math.floor(address) ~= address then
+        error("address must be a non-negative integer")
+    end
+    local count = p.count or 16
+    if type(count) ~= "number" or count < 1 then count = 1 end
+    if count > 64 then count = 64 end
+    count = math.floor(count)
+
+    local domain = p.domain
+    local instructions = {}
+    local pc = address
+    for i = 1, count do
+        local insn, err = disasm_one(pc, domain)
+        if not insn then
+            if i == 1 then
+                local sys = CAPS.getsystemid and emu.getsystemid() or "unknown"
+                error(string.format(
+                    "emu.disassemble failed at 0x%X (system=%s, domain=%s): %s",
+                    pc, tostring(sys), tostring(domain or "default"), tostring(err)
+                ))
+            end
+            break
+        end
+        instructions[#instructions + 1] = insn
+        pc = pc + insn.length
+    end
+    return { instructions = instructions }
+end
+
+local MAX_BP_HITS = 200
+local bp_active = {}   -- id -> { id, name, type, address, scope, pause_on_hit, capture_registers, capture_disasm, once, enabled }
+local bp_hits   = {}   -- oldest first, max MAX_BP_HITS
+local bp_dropped = 0
+
+local function bus_register_fn(bp_type)
+    if bp_type == "exec" then
+        if event and has(event, "on_bus_exec") then return event.on_bus_exec end
+        if event and has(event, "onmemoryexecute") then return event.onmemoryexecute end
+    elseif bp_type == "read" then
+        if event and has(event, "on_bus_read") then return event.on_bus_read end
+        if event and has(event, "onmemoryread") then return event.onmemoryread end
+    elseif bp_type == "write" then
+        if event and has(event, "on_bus_write") then return event.on_bus_write end
+        if event and has(event, "onmemorywrite") then return event.onmemorywrite end
+    else
+        error("type must be 'exec', 'read', or 'write' (got " .. tostring(bp_type) .. ")")
+    end
+    error("breakpoint event '" .. tostring(bp_type) .. "' is not available on this core/build")
+end
+
+local function clear_all_breakpoints()
+    local removed = {}
+    for id, bp in pairs(bp_active) do
+        bp.enabled = false
+        if CAPS.unregisterbyid then pcall(event.unregisterbyid, id) end
+        removed[#removed + 1] = id
+    end
+    bp_active = {}
+    return removed
+end
+
+local function cmd_add_breakpoint(p)
+    local bp_type = assert(p.type, "type required ('exec', 'read', or 'write')")
+    local address = assert(p.address, "address required")
+    if type(address) ~= "number" or address < 0 or math.floor(address) ~= address then
+        error("address must be a non-negative integer")
+    end
+    local reg_fn = bus_register_fn(bp_type)
+
+    local scope = p.scope
+    if scope ~= nil then
+        local scopes = available_scopes()
+        if #scopes > 0 then
+            local found = false
+            for _, s in ipairs(scopes) do
+                if s == scope then found = true; break end
+            end
+            if not found then
+                error("unknown scope: " .. tostring(scope) .. " (available: " .. table.concat(scopes, ", ") .. ")")
+            end
+        end
+    end
+
+    local bp_name = p.name
+    local pause_on_hit      = (p.pause_on_hit ~= false)
+    local capture_registers = (p.capture_registers ~= false)
+    local capture_disasm    = (p.capture_disasm == true)
+    local once              = (p.once == true)
+
+    local entry = {
+        id = nil,
+        name = bp_name,
+        type = bp_type,
+        address = address,
+        scope = scope,
+        pause_on_hit = pause_on_hit,
+        capture_registers = capture_registers,
+        capture_disasm = capture_disasm,
+        once = once,
+        enabled = true,
+    }
+
+    local cb = function(addr, val, flags)
+        if not entry.enabled then return end
+        local hit = {
+            id    = entry.id,
+            name  = entry.name,
+            type  = entry.type,
+            addr  = addr or entry.address,
+            val   = val,
+            flags = flags,
+            frame = CAPS.framecount and emu.framecount() or nil,
+        }
+        if CAPS.totalexecutedcycles then
+            local ok, c = pcall(emu.totalexecutedcycles)
+            if ok then hit.cycle = c end
+        end
+        if entry.capture_registers and CAPS.getregisters then
+            local ok, regs = pcall(snapshot_registers)
+            if ok then hit.registers = regs end
+        end
+        if entry.capture_disasm and CAPS.disassemble then
+            local insn = disasm_one(hit.addr, entry.scope)
+            if insn then hit.disasm = insn.disasm end
+        end
+
+        if #bp_hits >= MAX_BP_HITS then
+            table.remove(bp_hits, 1)
+            bp_dropped = bp_dropped + 1
+        end
+        bp_hits[#bp_hits + 1] = hit
+
+        if entry.once then
+            entry.enabled = false
+            if entry.id then
+                bp_active[entry.id] = nil
+                if CAPS.unregisterbyid then pcall(event.unregisterbyid, entry.id) end
+            end
+        end
+        if entry.pause_on_hit and CAPS.pause then
+            pcall(do_pause)
+        end
+    end
+
+    local ok, id_or_err
+    if scope ~= nil then
+        ok, id_or_err = pcall(reg_fn, cb, address, bp_name or ("mcp_bp_" .. bp_type), scope)
+    elseif bp_name ~= nil then
+        ok, id_or_err = pcall(reg_fn, cb, address, bp_name)
+    else
+        ok, id_or_err = pcall(reg_fn, cb, address)
+    end
+    if not ok or not id_or_err then
+        error("failed to register " .. bp_type .. " breakpoint at " .. string.format("0x%X", address) .. ": " .. tostring(id_or_err))
+    end
+
+    entry.id = tostring(id_or_err)
+    bp_active[entry.id] = entry
+    return {
+        id = entry.id,
+        name = entry.name,
+        type = entry.type,
+        address = entry.address,
+        scope = entry.scope,
+        pause_on_hit = entry.pause_on_hit,
+        capture_registers = entry.capture_registers,
+        capture_disasm = entry.capture_disasm,
+        once = entry.once,
+    }
+end
+
+local function cmd_remove_breakpoint(p)
+    if p.all == true then
+        local removed = clear_all_breakpoints()
+        return { removed = removed, remaining = 0 }
+    end
+    local id = assert(p.id, "id required (or set all = true)")
+    local entry = bp_active[id]
+    if not entry then
+        error("unknown breakpoint id: " .. tostring(id))
+    end
+    entry.enabled = false
+    bp_active[id] = nil
+    if CAPS.unregisterbyid then pcall(event.unregisterbyid, id) end
+    local remaining = 0
+    for _ in pairs(bp_active) do remaining = remaining + 1 end
+    return { removed = { id }, remaining = remaining }
+end
+
+local function cmd_list_breakpoints(p)
+    local list = {}
+    for _, bp in pairs(bp_active) do
+        list[#list + 1] = {
+            id = bp.id,
+            name = bp.name,
+            type = bp.type,
+            address = bp.address,
+            scope = bp.scope,
+            pause_on_hit = bp.pause_on_hit,
+            capture_registers = bp.capture_registers,
+            capture_disasm = bp.capture_disasm,
+            once = bp.once,
+        }
+    end
+    return { breakpoints = list, scopes = available_scopes() }
+end
+
+local function cmd_get_breakpoint_hits(p)
+    local limit = p.limit or 50
+    if type(limit) ~= "number" or limit < 1 then limit = 1 end
+    if limit > MAX_BP_HITS then limit = MAX_BP_HITS end
+    limit = math.floor(limit)
+    local clear = (p.clear ~= false)
+
+    local take = math.min(limit, #bp_hits)
+    local out = {}
+    for i = 1, take do
+        out[i] = bp_hits[i]
+    end
+    local dropped = bp_dropped
+    if clear then
+        for i = 1, take do
+            table.remove(bp_hits, 1)
+        end
+        bp_dropped = 0
+    end
+    return { hits = out, dropped = dropped, remaining = #bp_hits }
+end
+
 -- ── Dispatch table ──────────────────────────────────────────────────────────
 
 local HANDLERS = {
@@ -636,6 +982,13 @@ local HANDLERS = {
     screenshot           = cmd_screenshot,
     save_state           = cmd_save_state,
     load_state           = cmd_load_state,
+    get_registers        = cmd_get_registers,
+    set_register         = cmd_set_register,
+    disassemble          = cmd_disassemble,
+    add_breakpoint       = cmd_add_breakpoint,
+    remove_breakpoint    = cmd_remove_breakpoint,
+    list_breakpoints     = cmd_list_breakpoints,
+    get_breakpoint_hits  = cmd_get_breakpoint_hits,
 }
 
 local function dispatch(cmd)
@@ -722,6 +1075,13 @@ console.log(string.format("[mcp-bizhawk] socket server target: %s:%s", tostring(
 if comm.socketServerSetTimeout then
     comm.socketServerSetTimeout(50)
     console.log("[mcp-bizhawk] socket receive timeout set to 50ms")
+end
+
+-- Clean up any registered breakpoints when the script exits/reloads.
+if CAPS.onexit then
+    event.onexit(function()
+        clear_all_breakpoints()
+    end)
 end
 
 -- Default to hold-while-idle so the ROM stays paused between agent commands.
