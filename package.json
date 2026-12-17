@@ -1,6 +1,6 @@
 {
   "name": "mcp-bizhawk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server for BizHawk — drive NES/SNES/GB/GBC/GBA/Genesis/N64/PSX/Saturn and more through one Lua bridge",
   "license": "MIT",
   "type": "module",
@@ -29,12 +29,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dmang-dev/mcp-bizhawk.git"
+    "url": "git+https://github.com/kattothepast/mcp-bizhawk.git"
   },
   "bugs": {
-    "url": "https://github.com/dmang-dev/mcp-bizhawk/issues"
+    "url": "https://github.com/kattothepast/mcp-bizhawk/issues"
   },
-  "homepage": "https://github.com/dmang-dev/mcp-bizhawk#readme",
+  "homepage": "https://github.com/kattothepast/mcp-bizhawk#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0"
   },

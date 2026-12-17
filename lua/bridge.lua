@@ -63,6 +63,11 @@ local CAPS = {
     reboot_core  = client and has(client, "reboot_core"),
     openrom      = client and has(client, "openrom"),
     screenshot   = client and has(client, "screenshot"),
+    speedmode            = client and has(client, "speedmode"),
+    frameskip            = client and has(client, "frameskip"),
+    isturbo              = client and has(client, "isturbo"),
+    get_approx_framerate = client and has(client, "get_approx_framerate"),
+    getversion           = client and has(client, "getversion"),
     -- savestate
     savestate_save = savestate and has(savestate, "save"),
     savestate_load = savestate and has(savestate, "load"),
@@ -110,6 +115,20 @@ local CAPS = {
     on_bus_write        = event and (has(event, "on_bus_write") or has(event, "onmemorywrite")),
     unregisterbyid      = event and has(event, "unregisterbyid"),
     onexit              = event and has(event, "onexit"),
+    -- movie
+    movie_isloaded      = movie and has(movie, "isloaded"),
+    movie_filename      = movie and has(movie, "filename"),
+    movie_mode          = movie and has(movie, "mode"),
+    movie_length        = movie and has(movie, "length"),
+    movie_rerecords     = movie and has(movie, "getrerecordcount"),
+    movie_fps           = movie and has(movie, "getfps"),
+    movie_getreadonly   = movie and has(movie, "getreadonly"),
+    movie_setreadonly   = movie and has(movie, "setreadonly"),
+    movie_getinput      = movie and has(movie, "getinput"),
+    movie_getmnemonic   = movie and has(movie, "getinputasmnemonic"),
+    movie_play          = movie and has(movie, "play_from_start"),
+    movie_save          = movie and has(movie, "save"),
+    movie_stop          = movie and has(movie, "stop"),
 }
 
 -- ── Command handlers ────────────────────────────────────────────────────────
@@ -151,8 +170,9 @@ local function cmd_get_info(p)
         end
     end
     return {
-        system_id     = CAPS.getsystemid and emu.getsystemid() or nil,
-        rom_name      = CAPS.gameinfo_getromname and gameinfo.getromname() or nil,
+        system_id       = CAPS.getsystemid and emu.getsystemid() or nil,
+        bizhawk_version = CAPS.getversion and client.getversion() or nil,
+        rom_name        = CAPS.gameinfo_getromname and gameinfo.getromname() or nil,
         rom_hash      = CAPS.gameinfo_getromhash and gameinfo.getromhash() or nil,
         framecount    = CAPS.framecount and emu.framecount() or nil,
         paused        = paused,
@@ -1640,6 +1660,123 @@ local function cmd_wait_for(p)
     return res
 end
 
+-- ── Speed ───────────────────────────────────────────────────────────────────
+
+local function cmd_get_speed(p)
+    local turbo = nil
+    if CAPS.isturbo then turbo = client.isturbo() == true end
+    local fps = nil
+    if CAPS.get_approx_framerate then fps = client.get_approx_framerate() end
+    return { isturbo = turbo, approx_framerate = fps }
+end
+
+local function cmd_set_speed(p)
+    if p.percent == nil and p.frameskip == nil then
+        error("percent or frameskip required")
+    end
+    local pct = nil
+    if p.percent ~= nil then
+        if not CAPS.speedmode then error("client.speedmode not available") end
+        if type(p.percent) ~= "number" or p.percent ~= p.percent then
+            error("percent must be a number")
+        end
+        pct = math.floor(p.percent)
+        if pct < 1 then pct = 1 elseif pct > 6400 then pct = 6400 end
+    end
+    local fs = nil
+    if p.frameskip ~= nil then
+        if not CAPS.frameskip then error("client.frameskip not available") end
+        if type(p.frameskip) ~= "number" or p.frameskip ~= p.frameskip then
+            error("frameskip must be a number")
+        end
+        fs = math.floor(p.frameskip)
+        if fs < 0 then fs = 0 elseif fs > 60 then fs = 60 end
+    end
+    if pct ~= nil then client.speedmode(pct) end
+    if fs ~= nil then client.frameskip(fs) end
+    return { percent = pct, frameskip = fs }
+end
+
+-- ── Movies ──────────────────────────────────────────────────────────────────
+
+local function cmd_movie_status(p)
+    local loaded = false
+    if CAPS.movie_isloaded then loaded = movie.isloaded() == true end
+    if not loaded then return { loaded = false } end
+    local ro = nil
+    if CAPS.movie_getreadonly then ro = movie.getreadonly() == true end
+    return {
+        loaded         = true,
+        filename       = CAPS.movie_filename and movie.filename() or nil,
+        mode           = CAPS.movie_mode and movie.mode() or nil,
+        length         = CAPS.movie_length and movie.length() or nil,
+        rerecord_count = CAPS.movie_rerecords and movie.getrerecordcount() or nil,
+        fps            = CAPS.movie_fps and movie.getfps() or nil,
+        read_only      = ro,
+    }
+end
+
+local function cmd_movie_play(p)
+    if not CAPS.movie_play then error("movie.play_from_start not available") end
+    local path = assert(p.path, "path required")
+    movie.play_from_start(path)
+    return cmd_movie_status(p)
+end
+
+local function cmd_movie_stop(p)
+    if not CAPS.movie_stop then error("movie.stop not available") end
+    local save_changes = false
+    if p.save_changes == true then save_changes = true end
+    movie.stop(save_changes)
+    return { stopped = true, save_changes = save_changes }
+end
+
+local function cmd_movie_save(p)
+    if not CAPS.movie_save then error("movie.save not available") end
+    local filename = nil
+    if p.filename ~= nil and p.filename ~= "" then
+        filename = p.filename
+        movie.save(filename)
+    else
+        movie.save()
+        if CAPS.movie_filename then filename = movie.filename() end
+    end
+    return { saved = true, filename = filename }
+end
+
+local function cmd_movie_set_readonly(p)
+    if not CAPS.movie_setreadonly then error("movie.setreadonly not available") end
+    if type(p.read_only) ~= "boolean" then error("read_only boolean required") end
+    movie.setreadonly(p.read_only)
+    return { read_only = p.read_only }
+end
+
+local function cmd_movie_get_input(p)
+    if not CAPS.movie_getinput then error("movie.getinput not available") end
+    local frame = assert(p.frame, "frame required")
+    local raw
+    if p.controller ~= nil then
+        raw = movie.getinput(frame, p.controller)
+    else
+        raw = movie.getinput(frame)
+    end
+    local input = {}
+    if type(raw) == "table" then
+        for k, v in pairs(raw) do
+            local tv = type(v)
+            if tv == "boolean" or tv == "number" then
+                input[k] = v
+            end
+        end
+    end
+    local mnemonic = nil
+    if CAPS.movie_getmnemonic then
+        local ok, m = pcall(movie.getinputasmnemonic, frame)
+        if ok then mnemonic = m end
+    end
+    return { frame = frame, input = input, mnemonic = mnemonic }
+end
+
 -- ── Dispatch table ──────────────────────────────────────────────────────────
 
 local HANDLERS = {
@@ -1687,6 +1824,14 @@ local HANDLERS = {
     layers_set           = cmd_layers_set,
     load_rom             = cmd_load_rom,
     wait_for             = cmd_wait_for,
+    get_speed            = cmd_get_speed,
+    set_speed            = cmd_set_speed,
+    movie_status         = cmd_movie_status,
+    movie_play           = cmd_movie_play,
+    movie_stop           = cmd_movie_stop,
+    movie_save           = cmd_movie_save,
+    movie_set_readonly   = cmd_movie_set_readonly,
+    movie_get_input      = cmd_movie_get_input,
 }
 
 local function dispatch(cmd)

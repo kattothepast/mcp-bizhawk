@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -9,22 +10,33 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { BizhawkServer } from "./bizhawk.js";
-import { getLayoutsDir, loadLayouts, resolveLayoutGroup } from "./layouts.js";
+import { BizhawkLauncher } from "./launcher.js";
+import { formatFieldValue, getLayoutsDir, loadLayouts, resolveLayoutGroup } from "./layouts.js";
 import { formatPatternResult, parseBytePattern } from "./pattern.js";
-import { defaultSymbols, SymbolTable } from "./symbols.js";
+import { defaultSymbols, SYMBOL_FORMATS, SymbolTable, type SymbolFormat } from "./symbols.js";
 import { buildWaitForParams, WAIT_OPS, WAIT_WIDTHS } from "./wait-for.js";
 
 export const MAX_IMAGE_BYTES = 1_572_864;
 
+const DEFAULT_LUA_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "lua",
+  "bridge.lua",
+);
+
 export interface ToolOptions {
   layoutsDir?: string;
   symbols?: SymbolTable;
+  launcher?: BizhawkLauncher;
+  luaPath?: string;
 }
 
 export interface BizhawkClient {
   call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   getSystemId(): string | null;
   setSystemId?(id: string | null): void;
+  getAddress?(): { host: string; port: number } | null;
 }
 
 const VALID_BUTTONS = [
@@ -754,7 +766,8 @@ const TOOLS: Tool[] = [
       required: ["action"],
       properties: {
         action: { type: "string", enum: ["load", "clear", "status", "lookup"], description: "Operation to perform." },
-        path: { type: "string", description: "For 'load'. Path to the WLA-DX / Asar / RGBDS .sym file." },
+        path: { type: "string", description: "For 'load'. Path to the symbol file." },
+        format: { type: "string", enum: [...SYMBOL_FORMATS], default: "auto", description: "For 'load'. Symbol file format (default 'auto')." },
         query: { type: "string", description: "For 'lookup'. Case-insensitive label name substring (exact matches first)." },
         address: { type: "integer", minimum: 0, description: "For 'lookup'. Bus address to resolve (exact or nearest prior label within 0x100 bytes)." },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "For 'lookup'. Max matches returned (1..100, default 20)." },
@@ -856,6 +869,65 @@ const TOOLS: Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "bizhawk_launch",
+    description:
+      "Start, stop, restart, or check status of a managed EmuHawk (BizHawk) subprocess pointed at this MCP server's TCP listener and lua/bridge.lua. Supports optional per-system core overrides (generates a full temporary BizHawk config so EmuHawk does not hang on partial JSON), an optional .bk2 movie via --movie=, and an executable override.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["start", "stop", "restart", "status"], description: "Lifecycle operation to perform." },
+        rom: { type: "string", description: "Path to the ROM file to launch. Required for 'start' and 'restart'." },
+        cores: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional map of system ID to preferred core name (e.g. { SNES: 'BSNES' }).",
+        },
+        movie: { type: "string", description: "Optional path to a .bk2 movie file passed via --movie=." },
+        exe: { type: "string", description: "Optional override path to EmuHawk.exe." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bizhawk_movie",
+    description:
+      "Inspect and control BizHawk TAS movies (.bk2): status, play, stop, save, set_readonly, and get_input. Note: BizHawk 2.11 Lua has no movie.record(); start recording via CLI (--movie= in bizhawk_launch), the BizHawk UI, or set_readonly(false) on a loaded movie.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "play", "stop", "save", "set_readonly", "get_input"],
+          description: "Movie operation to perform.",
+        },
+        path: { type: "string", description: "For 'play'. Path to the .bk2 movie file (checked locally before calling BizHawk)." },
+        save_changes: { type: "boolean", description: "For 'stop'. Whether to save changes before closing the movie." },
+        filename: { type: "string", description: "For 'save'. Optional output filename; omit to save in place." },
+        read_only: { type: "boolean", description: "For 'set_readonly'. Required boolean (true = playback/read-only, false = read+write)." },
+        frame: { type: "integer", minimum: 0, description: "For 'get_input'. Required 0-based frame index." },
+        controller: { type: "integer", minimum: 1, description: "For 'get_input'. Optional 1-based controller index." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bizhawk_speed",
+    description:
+      "Get or set BizHawk emulation speed and frameskip. 'get' returns turbo status and approximate framerate; 'set' applies speed percent (1..6400) and/or frameskip (0..60) — at least one is required.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["get", "set"], description: "'get' queries speed status; 'set' updates percent and/or frameskip." },
+        percent: { type: "integer", minimum: 1, maximum: 6400, description: "For 'set'. Target emulation speed percentage (1..6400)." },
+        frameskip: { type: "integer", minimum: 0, maximum: 60, description: "For 'set'. Frameskip count (0..60)." },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 type ContentBlock =
@@ -934,6 +1006,7 @@ export async function handleToolCall(
           framecount?: number;
           paused?: boolean;
           debug_supported?: boolean;
+          bizhawk_version?: string;
           memory_domains?: string[];
           current_memory_domain?: string;
           capabilities?: Record<string, boolean>;
@@ -946,6 +1019,9 @@ export async function handleToolCall(
         ];
         if (typeof r.paused === "boolean") {
           lines.push(`Paused:     ${r.paused}`);
+        }
+        if (r.bizhawk_version) {
+          lines.push(`Version:    ${r.bizhawk_version}`);
         }
         if (r.debug_supported === false) {
           const rec =
@@ -1183,9 +1259,10 @@ export async function handleToolCall(
           "read_fields",
           rpcParams,
         );
-        const fields: Record<string, number> = {};
+        const fields: Record<string, unknown> = {};
         for (let i = 0; i < group.fields.length; i++) {
-          fields[group.fields[i].name] = res.values[i];
+          const f = group.fields[i];
+          fields[f.name] = formatFieldValue(f, res.values[i]);
         }
 
         const payload: Record<string, unknown> = { fields };
@@ -1469,7 +1546,7 @@ export async function handleToolCall(
           if (typeof p.path !== "string" || p.path.length === 0) {
             throw new Error("bizhawk_symbols(action='load') requires 'path'");
           }
-          return ok(JSON.stringify(symbols.loadFile(p.path)));
+          return ok(JSON.stringify(symbols.loadFile(p.path, (p.format as SymbolFormat | undefined) ?? "auto")));
         }
         if (p.action === "clear") {
           symbols.clear();
@@ -1598,6 +1675,117 @@ export async function handleToolCall(
         });
         const r = await bh.call("wait_for", params as unknown as Record<string, unknown>);
         return ok(JSON.stringify(r));
+      }
+
+      case "bizhawk_launch": {
+        const launcher = opts.launcher;
+        if (!launcher) {
+          throw new Error("bizhawk_launch is unavailable: no launcher configured");
+        }
+        if (p.action === "status") {
+          return ok(JSON.stringify(launcher.status()));
+        }
+        if (p.action === "stop") {
+          return ok(JSON.stringify(launcher.stop()));
+        }
+        if (p.action === "start" || p.action === "restart") {
+          if (typeof p.rom !== "string" || p.rom.length === 0) {
+            throw new Error(`bizhawk_launch(action='${p.action}') requires 'rom'`);
+          }
+          let addr: { host: string; port: number } | null;
+          if (bh.getAddress) {
+            addr = bh.getAddress();
+            if (!addr) {
+              throw new Error("BizHawk TCP server is not listening yet");
+            }
+          } else {
+            addr = {
+              host: process.env.BIZHAWK_HOST || "127.0.0.1",
+              port: Number(process.env.BIZHAWK_PORT || 8766),
+            };
+          }
+          const launchOpts = {
+            rom: p.rom,
+            host: addr.host,
+            port: addr.port,
+            luaPath: opts.luaPath ?? DEFAULT_LUA_PATH,
+            ...(p.cores !== undefined ? { cores: p.cores as Record<string, string> } : {}),
+            ...(typeof p.movie === "string" && p.movie.length > 0 ? { movie: p.movie } : {}),
+            ...(typeof p.exe === "string" && p.exe.length > 0 ? { exe: p.exe } : {}),
+          };
+          const status = p.action === "start" ? launcher.start(launchOpts) : launcher.restart(launchOpts);
+          return ok(JSON.stringify(status));
+        }
+        throw new Error(`bizhawk_launch requires action start, stop, restart, or status (got ${String(p.action)})`);
+      }
+
+      case "bizhawk_movie": {
+        if (p.action === "status") {
+          const r = await bh.call("movie_status");
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "play") {
+          if (typeof p.path !== "string" || p.path.length === 0) {
+            throw new Error("bizhawk_movie(action='play') requires a non-empty 'path'");
+          }
+          if (!fs.existsSync(p.path)) {
+            throw new Error(`Movie file not found: ${p.path}`);
+          }
+          const r = await bh.call("movie_play", { path: p.path });
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "stop") {
+          const params: Record<string, unknown> = {};
+          if (typeof p.save_changes === "boolean") params.save_changes = p.save_changes;
+          const r = await bh.call("movie_stop", params);
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "save") {
+          const params: Record<string, unknown> = {};
+          if (typeof p.filename === "string" && p.filename.length > 0) params.filename = p.filename;
+          const r = await bh.call("movie_save", params);
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "set_readonly") {
+          if (typeof p.read_only !== "boolean") {
+            throw new Error("bizhawk_movie(action='set_readonly') requires boolean 'read_only'");
+          }
+          const r = await bh.call("movie_set_readonly", { read_only: p.read_only });
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "get_input") {
+          if (typeof p.frame !== "number" || !Number.isInteger(p.frame) || p.frame < 0) {
+            throw new Error("bizhawk_movie(action='get_input') requires non-negative integer 'frame'");
+          }
+          const params: Record<string, unknown> = { frame: p.frame };
+          if (p.controller !== undefined) {
+            if (typeof p.controller !== "number" || !Number.isInteger(p.controller) || p.controller < 1) {
+              throw new Error("bizhawk_movie(action='get_input'): 'controller' must be an integer >= 1");
+            }
+            params.controller = p.controller;
+          }
+          const r = await bh.call("movie_get_input", params);
+          return ok(JSON.stringify(r));
+        }
+        throw new Error(`bizhawk_movie requires action status, play, stop, save, set_readonly, or get_input (got ${String(p.action)})`);
+      }
+
+      case "bizhawk_speed": {
+        if (p.action === "get") {
+          const r = await bh.call("get_speed");
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "set") {
+          if (p.percent === undefined && p.frameskip === undefined) {
+            throw new Error("bizhawk_speed(action='set') requires at least one of 'percent' or 'frameskip'");
+          }
+          const params: Record<string, unknown> = {};
+          if (p.percent !== undefined) params.percent = p.percent;
+          if (p.frameskip !== undefined) params.frameskip = p.frameskip;
+          const r = await bh.call("set_speed", params);
+          return ok(JSON.stringify(r));
+        }
+        throw new Error(`bizhawk_speed requires action get or set (got ${String(p.action)})`);
       }
 
       default:

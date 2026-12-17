@@ -1,7 +1,10 @@
 #!/usr/bin/env node
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BizhawkServer } from "./bizhawk.js";
+import { BizhawkLauncher } from "./launcher.js";
 import { defaultSymbols } from "./symbols.js";
 import { registerTools } from "./tools.js";
 
@@ -36,12 +39,20 @@ async function main() {
     process.exit(1);
   }
 
+  const launcher = new BizhawkLauncher();
+  const luaPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "lua",
+    "bridge.lua",
+  );
+
   const server = new Server(
     { name: "mcp-bizhawk", version: "0.1.0" },
     { capabilities: { tools: {} } },
   );
 
-  registerTools(server, bh);
+  registerTools(server, bh, { launcher, luaPath });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -54,6 +65,7 @@ async function main() {
   // EADDRINUSE until the orphan is manually killed.
   const shutdown = (reason: string) => {
     process.stderr.write(`[mcp-bizhawk] shutting down (${reason})\n`);
+    launcher.stop();
     bh.stop();
     process.exit(0);
   };

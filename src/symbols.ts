@@ -1,4 +1,8 @@
 import fs from "node:fs";
+import path from "node:path";
+
+export const SYMBOL_FORMATS = ["auto", "wla", "nocash", "mlb", "dbg", "nl"] as const;
+export type SymbolFormat = (typeof SYMBOL_FORMATS)[number];
 
 export interface SymbolEntry {
   name: string;
@@ -52,6 +56,129 @@ export function parseWlaSym(text: string): SymbolEntry[] {
   return entries;
 }
 
+export function parseNocashSym(text: string): SymbolEntry[] {
+  const entries: SymbolEntry[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const semi = rawLine.indexOf(";");
+    const line = (semi === -1 ? rawLine : rawLine.slice(0, semi)).trim();
+    if (line.length === 0) continue;
+    if (line.startsWith("[") && line.endsWith("]")) continue;
+
+    // BB:AAAA Name
+    const banked = line.match(/^([0-9a-fA-F]+):([0-9a-fA-F]+)\s+(\S+)/);
+    if (banked) {
+      const bank = parseInt(banked[1], 16);
+      const offset = parseInt(banked[2], 16);
+      entries.push({ name: banked[3], address: ((bank << 16) | offset) >>> 0 });
+      continue;
+    }
+
+    // BBBBAAAA Name (or flat hex address)
+    const flat = line.match(/^([0-9a-fA-F]{4,8})\s+(\S+)/);
+    if (flat) {
+      entries.push({ name: flat[2], address: parseInt(flat[1], 16) >>> 0 });
+    }
+  }
+
+  return entries;
+}
+
+export function parseMesenMlb(text: string): SymbolEntry[] {
+  const entries: SymbolEntry[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("//") || line.startsWith("#")) continue;
+
+    const parts = line.split(":");
+    if (parts.length < 3) continue;
+
+    const type = parts[0].trim();
+    const addrField = parts[1].trim();
+    const name = parts[2].trim();
+    if (type.length === 0 || name.length === 0) continue;
+
+    const addrMatch = addrField.match(/^([0-9a-fA-F]+)(?:-[0-9a-fA-F]+)?$/);
+    if (!addrMatch) continue;
+
+    entries.push({ name, address: parseInt(addrMatch[1], 16) >>> 0 });
+  }
+
+  return entries;
+}
+
+export function parseCa65Dbg(text: string): SymbolEntry[] {
+  const entries: SymbolEntry[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (!rawLine.startsWith("sym\t") && !rawLine.startsWith("sym ")) continue;
+
+    const body = rawLine.slice(4);
+    if (/(?:^|[,\s])type=imp(?=$|[,\s])/.test(body)) continue;
+
+    const nameMatch = body.match(/(?:^|[,\s])name="([^"]+)"/);
+    const valMatch = body.match(/(?:^|[,\s])val=(0[xX][0-9a-fA-F]+|[0-9]+)(?=$|[,\s])/);
+    if (!nameMatch || !valMatch) continue;
+
+    const rawVal = valMatch[1];
+    const address = (rawVal.startsWith("0x") || rawVal.startsWith("0X")
+      ? parseInt(rawVal, 16)
+      : parseInt(rawVal, 10)) >>> 0;
+    entries.push({ name: nameMatch[1], address });
+  }
+
+  return entries;
+}
+
+export function parseFceuxNl(text: string): SymbolEntry[] {
+  const entries: SymbolEntry[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || !line.startsWith("$")) continue;
+
+    const match = line.match(/^\$([0-9a-fA-F]+)#([^#]*)/);
+    if (!match) continue;
+
+    const name = match[2].trim();
+    if (name.length === 0) continue;
+
+    entries.push({ name, address: parseInt(match[1], 16) >>> 0 });
+  }
+
+  return entries;
+}
+
+export function detectSymbolFormat(filePath: string, text: string): Exclude<SymbolFormat, "auto"> {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".mlb") return "mlb";
+  if (ext === ".dbg") return "dbg";
+  if (ext === ".nl") return "nl";
+
+  if (/\[labels\]/i.test(text) || /^[0-9a-fA-F]{2}:[0-9a-fA-F]{4}\s/m.test(text)) return "wla";
+  if (/^sym\t/m.test(text)) return "dbg";
+  if (/^\$[0-9a-fA-F]+#/m.test(text)) return "nl";
+  if (/^[A-Za-z]+:[0-9a-fA-F]+:/m.test(text)) return "mlb";
+  if (/^[0-9a-fA-F]{8}\s+\S+/m.test(text)) return "nocash";
+  return "wla";
+}
+
+function parseByFormat(text: string, format: Exclude<SymbolFormat, "auto">): SymbolEntry[] {
+  switch (format) {
+    case "wla":
+      return parseWlaSym(text);
+    case "nocash":
+      return parseNocashSym(text);
+    case "mlb":
+      return parseMesenMlb(text);
+    case "dbg":
+      return parseCa65Dbg(text);
+    case "nl":
+      return parseFceuxNl(text);
+  }
+}
+
 export class SymbolTable {
   private sourcePath: string | null = null;
   private byName = new Map<string, number>();
@@ -73,8 +200,7 @@ export class SymbolTable {
     this.sorted = [];
   }
 
-  loadFromText(text: string, sourcePath: string | null = null): { path: string | null; count: number } {
-    const entries = parseWlaSym(text);
+  private loadEntries(entries: SymbolEntry[], sourcePath: string | null): void {
     this.clear();
     this.sourcePath = sourcePath;
     for (const e of entries) {
@@ -89,13 +215,28 @@ export class SymbolTable {
     this.sorted = Array.from(this.byName.entries())
       .map(([name, address]) => ({ name, address }))
       .sort((a, b) => a.address - b.address || a.name.localeCompare(b.name));
+  }
+
+  loadFromText(text: string, sourcePath: string | null = null): { path: string | null; count: number } {
+    this.loadEntries(parseWlaSym(text), sourcePath);
     return this.status;
   }
 
-  loadFile(filePath: string): { path: string; count: number } {
-    const text = fs.readFileSync(filePath, "utf8");
-    this.loadFromText(text, filePath);
-    return { path: filePath, count: this.byName.size };
+  loadFile(
+    filePath: string,
+    format: SymbolFormat = "auto",
+  ): { path: string; count: number; format: Exclude<SymbolFormat, "auto"> } {
+    if (!(SYMBOL_FORMATS as readonly string[]).includes(format)) {
+      throw new Error(
+        `Invalid symbol format "${String(format)}". Expected one of: ${SYMBOL_FORMATS.join(", ")}.`,
+      );
+    }
+    const resolved = path.resolve(filePath);
+    const text = fs.readFileSync(resolved, "utf8");
+    const resolvedFormat: Exclude<SymbolFormat, "auto"> =
+      format === "auto" ? detectSymbolFormat(resolved, text) : format;
+    this.loadEntries(parseByFormat(text, resolvedFormat), resolved);
+    return { path: resolved, count: this.size, format: resolvedFormat };
   }
 
   resolve(name: string): number {

@@ -7,11 +7,25 @@ export type FieldWidth = (typeof VALID_WIDTHS)[number];
 
 const WIDTH_SET = new Set<string>(VALID_WIDTHS);
 
+const WIDTH_BITS: Record<FieldWidth, number> = {
+  u8: 8,
+  u16le: 16,
+  u16be: 16,
+  u32le: 32,
+  u32be: 32,
+};
+
+const BIT_KEY_RE = /^(0|[1-9][0-9]*)$/;
+
 export interface LayoutField {
   name: string;
   domain: string;
   address: number;
   width: FieldWidth;
+  signed?: boolean;
+  hex?: boolean;
+  enum?: Record<string, string>;
+  bitfield?: Record<string, string>;
 }
 
 export interface LayoutGroup {
@@ -67,12 +81,115 @@ function parseField(raw: unknown, groupName: string, idx: number): LayoutField {
       `group "${groupName}" field "${raw.name}".width must be one of ${VALID_WIDTHS.join(", ")} (got ${String(raw.width)})`,
     );
   }
+  const width = raw.width as FieldWidth;
+  if (raw.signed !== undefined && typeof raw.signed !== "boolean") {
+    throw new Error(`group "${groupName}" field "${raw.name}".signed, when set, must be a boolean`);
+  }
+  if (raw.hex !== undefined && typeof raw.hex !== "boolean") {
+    throw new Error(`group "${groupName}" field "${raw.name}".hex, when set, must be a boolean`);
+  }
+
+  let enumMap: Record<string, string> | undefined;
+  if (raw.enum !== undefined) {
+    if (!isPlainObject(raw.enum)) {
+      throw new Error(`group "${groupName}" field "${raw.name}".enum, when set, must be an object`);
+    }
+    enumMap = {};
+    for (const [k, v] of Object.entries(raw.enum)) {
+      if (typeof v !== "string") {
+        throw new Error(`group "${groupName}" field "${raw.name}".enum["${k}"] must be a string`);
+      }
+      enumMap[k] = v;
+    }
+  }
+
+  let bitfieldMap: Record<string, string> | undefined;
+  if (raw.bitfield !== undefined) {
+    if (!isPlainObject(raw.bitfield)) {
+      throw new Error(`group "${groupName}" field "${raw.name}".bitfield, when set, must be an object`);
+    }
+    if (raw.signed === true) {
+      throw new Error(`group "${groupName}" field "${raw.name}" cannot combine bitfield with signed: true`);
+    }
+    const bits = WIDTH_BITS[width];
+    bitfieldMap = {};
+    for (const [k, v] of Object.entries(raw.bitfield)) {
+      if (!BIT_KEY_RE.test(k)) {
+        throw new Error(
+          `group "${groupName}" field "${raw.name}".bitfield key "${k}" must be an integer string in 0..${bits - 1}`,
+        );
+      }
+      const bit = Number(k);
+      if (bit > 31 || bit >= bits) {
+        throw new Error(
+          `group "${groupName}" field "${raw.name}".bitfield key "${k}" is out of range for ${width} (0..${bits - 1})`,
+        );
+      }
+      if (typeof v !== "string" || v.length === 0) {
+        throw new Error(`group "${groupName}" field "${raw.name}".bitfield["${k}"] must be a non-empty string`);
+      }
+      bitfieldMap[k] = v;
+    }
+  }
+
   return {
     name: raw.name,
     domain: raw.domain,
     address: raw.address,
-    width: raw.width as FieldWidth,
+    width,
+    ...(raw.signed !== undefined ? { signed: raw.signed } : {}),
+    ...(raw.hex !== undefined ? { hex: raw.hex } : {}),
+    ...(enumMap !== undefined ? { enum: enumMap } : {}),
+    ...(bitfieldMap !== undefined ? { bitfield: bitfieldMap } : {}),
   };
+}
+
+export function formatFieldValue(field: LayoutField, raw: number): unknown {
+  if (!field.signed && !field.hex && !field.enum && !field.bitfield) {
+    return raw;
+  }
+
+  const bits = WIDTH_BITS[field.width];
+  const hexDigits = bits / 4;
+
+  let val = raw;
+  if (field.signed) {
+    const signBit = 2 ** (bits - 1);
+    const mod = 2 ** bits;
+    val = raw >= signBit ? raw - mod : raw;
+  }
+
+  if (field.bitfield) {
+    const flags = Object.entries(field.bitfield)
+      .map(([k, label]) => [Number(k), label] as const)
+      .sort((a, b) => a[0] - b[0])
+      .filter(([bit]) => ((raw >>> bit) & 1) === 1)
+      .map(([, label]) => label);
+    return field.hex
+      ? { raw: "0x" + (raw >>> 0).toString(16).toUpperCase().padStart(hexDigits, "0"), flags }
+      : { raw, flags };
+  }
+
+  if (field.enum) {
+    const valKey = String(val);
+    const rawKey = String(raw);
+    let label: string | null = null;
+    if (Object.prototype.hasOwnProperty.call(field.enum, valKey)) {
+      label = field.enum[valKey];
+    } else if (rawKey !== valKey && Object.prototype.hasOwnProperty.call(field.enum, rawKey)) {
+      label = field.enum[rawKey];
+    }
+    return { raw: val, label };
+  }
+
+  if (field.hex) {
+    if (field.signed && val < 0) {
+      return "-0x" + Math.abs(val).toString(16).toUpperCase().padStart(hexDigits, "0");
+    }
+    return "0x" + (val >>> 0).toString(16).toUpperCase().padStart(hexDigits, "0");
+  }
+
+  return val;
 }
 
 function parseLayout(raw: unknown): LayoutDef {

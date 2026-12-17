@@ -147,7 +147,8 @@ The server speaks standard MCP over stdio. Run `node dist/index.js` (or `mcp-biz
 | `BIZHAWK_HOST`    | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
 | `BIZHAWK_PORT`    | `8766`      | TCP port to listen on for BizHawk                                 |
 | `BIZHAWK_LAYOUTS` | `./layouts` | Directory containing `*.json` memory layout files                 |
-| `BIZHAWK_SYMBOLS` | *(unset)*   | Optional WLA-DX / Asar / RGBDS `.sym` file to load on startup     |
+| `BIZHAWK_SYMBOLS` | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
+| `BIZHAWK_EXE`     | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
 
 ## Fork additions (vs. upstream `dmang-dev/mcp-bizhawk` 0.2.0)
 
@@ -156,9 +157,9 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 - **Hold-while-idle:** `lua/bridge.lua` pauses on load (`client.pause()`) and calls `emu.yield()` when paused so the game never drifts while an agent thinks. `bizhawk_frame_advance` and `bizhawk_play_input_sequence` unpause temporarily, step, and restore pause automatically (and stop early if a `pause_on_hit` breakpoint fires).
 - **Inline screenshots:** `bizhawk_screenshot` accepts an optional `path` (defaulting to the OS temp directory) and returns the PNG inline as an MCP image block (1.5 MiB / `1572864`-byte cap; oversize or missing files omit the image and report the reason).
 - **Scaled playback timeout:** `bizhawk_play_input_sequence` timeout scales as `max(10000, 1000 + frames * 50)` ms.
-- **On-disk memory layouts:** Shipped `layouts/template.json` and `layouts/alttpr.json` (groups: `core`, `link`, `vitals`, `items`, `equipment`, `progress`). Game knowledge stays out of the standing MCP tool list until requested.
-- **Debugging & RAM hunting:** Registers, disassembly, bus-level `exec`/`read`/`write` breakpoints with optional `value`/`mask`/`op` filters and 200-entry ring buffer, Lua-side memory snapshots/diff, WLA-DX `.sym` symbol loading/annotation, AOB byte-pattern scanning with wildcards, and conditional frame stepping (`bizhawk_wait_for`).
-- **Lifecycle & graphics:** Fast in-memory savestates (up to 16 named slots, no disk I/O), SNES/NES PPU layer toggles, and in-place ROM switching with automatic state cleanup.
+- **On-disk memory layouts:** Shipped `layouts/template.json` and `layouts/alttpr.json` (groups: `core`, `link`, `vitals`, `items`, `equipment`, `progress`), with optional `signed`, `hex`, `enum`, and `bitfield` field formatting in `bizhawk_observe`. Game knowledge stays out of the standing MCP tool list until requested.
+- **Debugging & RAM hunting:** Registers, disassembly, bus-level `exec`/`read`/`write` breakpoints with optional `value`/`mask`/`op` filters and 200-entry ring buffer, Lua-side memory snapshots/diff, multi-format symbol loading/annotation (`wla`, `nocash`, `mlb`, `dbg`, `nl`), AOB byte-pattern scanning with wildcards, and conditional frame stepping (`bizhawk_wait_for`).
+- **Lifecycle, playback & graphics:** Managed `EmuHawk.exe` launching with `PreferredCores` config generation (`bizhawk_launch`), fast in-memory savestates (up to 16 named slots, no disk I/O), SNES/NES PPU layer toggles, in-place ROM switching with automatic state cleanup, `.bk2` movie control (`bizhawk_movie`), and speed/frameskip control (`bizhawk_speed`).
 - **On-demand agent skill:** [`docs/skills/bizhawk-alttpr/SKILL.md`](docs/skills/bizhawk-alttpr/SKILL.md) documents the low-token ALTTPR debugging workflow.
 
 ### Additional tools
@@ -166,7 +167,7 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | Tool | Description |
 |------|-------------|
 | `bizhawk_list_layouts` | List loaded layout names, `system`, and group names (plus any parse `errors`) |
-| `bizhawk_observe` | Read one layout group in a single round-trip (optional `screenshot: true`) |
+| `bizhawk_observe` | Read one layout group in a single round-trip (optional `screenshot: true`); supports optional `signed`, `hex`, `enum`, and `bitfield` field formatting |
 | `bizhawk_write_layout` | Write one or more named fields in a layout group in a single round-trip |
 | `bizhawk_get_registers` | Read CPU registers/flags (optional `names` filter) plus executed cycle count |
 | `bizhawk_set_register` | Write an integer value to a named CPU register or flag |
@@ -175,18 +176,37 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_list_breakpoints` | List active breakpoints and `event.availableScopes()` |
 | `bizhawk_get_breakpoint_hits` | Read/drain recorded hit snapshots (`limit` 1–200, `clear` default `true`, symbol-annotated) |
 | `bizhawk_memory_snapshot` | `save` / `diff` / `list` / `delete` in-memory Lua RAM snapshots (`changed`/`increased`/`decreased`/`unchanged`) |
-| `bizhawk_symbols` | `load` / `clear` / `status` / `lookup` WLA-DX / Asar / RGBDS `.sym` labels |
+| `bizhawk_symbols` | `load` / `clear` / `status` / `lookup` labels; auto-detected or explicit `format`: `wla` (WLA-DX `.sym`), `nocash` (Asar `--symbols=nocash` `.sym`), `mlb` (Mesen `.mlb`), `dbg` (ca65 `.dbg`), `nl` (FCEUX `.nl`) |
 | `bizhawk_mem_state` | Fast in-memory savestates (`save` / `load` / `list` / `delete`, up to 16 named states, cleared on ROM load or script exit) |
 | `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
 | `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
-| `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when WLA-DX symbols are loaded |
+| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process with automatic full-config generation for `PreferredCores` overrides (`cores`), optional `movie` (`--movie=`), and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`) |
+| `bizhawk_movie` | Inspect or control `.bk2` movies (`status`, `play`, `stop`, `save`, `set_readonly`, `get_input`) |
+| `bizhawk_speed` | Query (`isturbo`, `approx_framerate`) or set emulation speed (`percent` 1–6400 via `client.speedmode`) and `frameskip` (0–60 via `client.frameskip`) |
+| `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when symbols are loaded |
 | `bizhawk_wait_for` | Step frames up to `max_frames` (optionally holding buttons) until a raw address or `layout`/`group`/`field` satisfies `eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `changed`, `bit_set`, or `bit_clear` (or a `pause_on_hit` breakpoint pauses execution) |
+
+### Layout field formatting (`bizhawk_observe`)
+
+Layout fields may declare optional formatting properties:
+
+- `signed` (boolean) — interpret the raw bytes as signed two's complement
+- `hex` (boolean) — include hexadecimal formatting
+- `enum` (`{ "value": "Label" }`) — map numeric values to display labels
+- `bitfield` (`{ "bitIndex": "FlagName" }`) — decode set bits into named flags (cannot be combined with `signed: true`)
+
+Fields without these options still return plain unsigned numbers.
 
 ### BizHawk 2.11 SNES core note
 
 BizHawk 2.11 defaults SNES to **`Snes9x`**, which does **not** expose registers, disassembly, or memory callbacks. For debugging tools (`bizhawk_get_registers`, `bizhawk_disassemble`, `bizhawk_set_breakpoint`), switch **Config → Preferred Cores → SNES → `BSNESv115+`** before loading a ROM. When `debug_supported` is `false`, `bizhawk_get_info` appends a core hint (`SNES` → `BSNESv115+`, `NES` → `NesHawk`).
 
 For `bizhawk_layers` on SNES in BizHawk 2.11, only the **`BSNES`** (v087) core implements `snes.setlayer_*`; **`BSNESv115+`** and **`Snes9x`** silently ignore it (the tool returns a `warning` when requested layers do not change).
+
+Additional BizHawk 2.11 Lua API limitations:
+
+- **`bizhawk_movie`:** BizHawk 2.11 Lua does not expose `movie.record()`. Initiate recording via CLI (`--movie=` in `bizhawk_launch`), the BizHawk UI, or `set_readonly(false)` on a loaded movie.
+- **`bizhawk_speed`:** BizHawk 2.11 does not expose `client.unthrottle` or `console.getlog`.
 
 *(Note: BizHawk Lua callbacks capture exact `addr`, `val`, and `registers` at the hit instant, while `pause_on_hit` pauses at the **end of the current frame**.)*
 
@@ -195,7 +215,7 @@ For `bizhawk_layers` on SNES in BizHawk 2.11, only the **`BSNES`** (v087) core i
 | Tool | Description |
 |------|-------------|
 | `bizhawk_ping` | Verify bridge connectivity (returns `pong`) |
-| `bizhawk_get_info` | ROM name, ROM hash, framecount, memory domains, capabilities, plus a core hint when `debug_supported` is `false` (`SNES` → `BSNESv115+`, `NES` → `NesHawk`) |
+| `bizhawk_get_info` | ROM name, ROM hash, `bizhawk_version` (when available), framecount, memory domains, capabilities, plus a core hint when `debug_supported` is `false` (`SNES` → `BSNESv115+`, `NES` → `NesHawk`) |
 | `bizhawk_list_memory_domains` | List available memory domains for the loaded core |
 | `bizhawk_read8` / `bizhawk_read16` / `bizhawk_read32` | Read u8 / u16-LE / u32-LE from memory |
 | `bizhawk_write8` / `bizhawk_write16` / `bizhawk_write32` | Write to memory |
@@ -263,13 +283,14 @@ npm run test:live  # gated live smoke test against EmuHawk (skips when BIZHAWK_T
 npm run dev        # tsc --watch — autobuilds on src/ changes
 ```
 
-`npm run test:live` runs `scripts/live-smoke.mjs`, generating a temporary BizHawk config, launching EmuHawk with `lua/bridge.lua`, and exercising `bizhawk_get_info`, `bizhawk_mem_state`, `bizhawk_layers`, `bizhawk_scan_pattern`, `bizhawk_wait_for`, and (optionally) `bizhawk_load_rom`. It skips cleanly with exit code `0` when `BIZHAWK_TEST_ROM` is unset or `BIZHAWK_EXE` is missing.
+`npm run test:live` runs `scripts/live-smoke.mjs`, generating a temporary BizHawk config, launching EmuHawk with `lua/bridge.lua`, and exercising `bizhawk_get_info`, `bizhawk_mem_state`, `bizhawk_layers`, `bizhawk_scan_pattern`, `bizhawk_wait_for` (including timeout), `bizhawk_speed`, `bizhawk_movie`, and (optionally) `bizhawk_load_rom`. When `BIZHAWK_TEST_NES_ROM` is set, it also verifies `NesHawk` `debug_supported: true` and NES `bizhawk_layers` (`background`/`sprites`). It skips cleanly with exit code `0` when `BIZHAWK_TEST_ROM` is unset or `BIZHAWK_EXE` is missing.
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
 | `BIZHAWK_TEST_ROM` | *(unset)* | Required ROM path to run the live smoke test; skips cleanly when unset |
 | `BIZHAWK_EXE` | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Path to `EmuHawk.exe` |
 | `BIZHAWK_TEST_ROM_2` | *(unset)* | Optional second ROM path to exercise `bizhawk_load_rom` |
+| `BIZHAWK_TEST_NES_ROM` | *(unset)* | Optional NES ROM path to verify `NesHawk` `debug_supported: true` and NES `bizhawk_layers` (`background`/`sprites`) |
 | `BIZHAWK_SNES_CORE` | `BSNES` | SNES preferred core written to the temporary config |
 
 ```powershell

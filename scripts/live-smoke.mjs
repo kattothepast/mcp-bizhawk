@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BizhawkServer } from "../dist/bizhawk.js";
+import { DEFAULT_EMUHAWK_EXE, generateBizhawkConfig } from "../dist/launcher.js";
 import { handleToolCall } from "../dist/tools.js";
 
-const DEFAULT_EMUHAWK = "C:\\Users\\cody\\Projects\\bizhawk-mcp\\EmuHawk.exe";
 const DEFAULT_SNES_CORE = "BSNES";
 const READY_DEADLINE_MS = 25_000;
 
@@ -16,15 +16,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const bridgeLua = path.resolve(__dirname, "..", "lua", "bridge.lua");
 
-const emuhawkExe = process.env.BIZHAWK_EXE || DEFAULT_EMUHAWK;
+const emuhawkExe = process.env.BIZHAWK_EXE || DEFAULT_EMUHAWK_EXE;
 const rom1 = process.env.BIZHAWK_TEST_ROM;
 const rom2 = process.env.BIZHAWK_TEST_ROM_2;
+const nesRom = process.env.BIZHAWK_TEST_NES_ROM;
 const snesCore = process.env.BIZHAWK_SNES_CORE || DEFAULT_SNES_CORE;
 
 if (!rom1 || !fs.existsSync(rom1)) {
   console.log(
     "live-smoke: SKIP — set BIZHAWK_TEST_ROM to an existing ROM path to run " +
-      "(optional: BIZHAWK_EXE, BIZHAWK_TEST_ROM_2, BIZHAWK_SNES_CORE).",
+      "(optional: BIZHAWK_EXE, BIZHAWK_TEST_ROM_2, BIZHAWK_SNES_CORE, BIZHAWK_TEST_NES_ROM).",
   );
   process.exit(0);
 }
@@ -35,52 +36,13 @@ if (!fs.existsSync(emuhawkExe)) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
-
-function generateConfig(baseCfgPath, finalCfgPath) {
-  // A bare partial JSON --config hangs EmuHawk; generate a full default config first.
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    `$p = Start-Process -FilePath ${psQuote(emuhawkExe)} -ArgumentList ${psQuote(`--config=${baseCfgPath}`)} -PassThru`,
-    "$deadline = [DateTime]::UtcNow.AddSeconds(15)",
-    "while (-not $p.HasExited -and $p.MainWindowHandle -eq 0 -and [DateTime]::UtcNow -lt $deadline) {",
-    "  Start-Sleep -Milliseconds 100",
-    "  try { $p.Refresh() } catch {}",
-    "}",
-    "Start-Sleep -Milliseconds 1000",
-    "if (-not $p.HasExited) {",
-    "  [void]$p.CloseMainWindow()",
-    "  if (-not $p.WaitForExit(5000)) {",
-    "    try { $p.Kill() } catch {}",
-    "    try { [void]$p.WaitForExit(2000) } catch {}",
-    "  }",
-    "}",
-  ].join("; ");
-
-  const res = spawnSync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    { encoding: "utf8", timeout: 30_000 },
-  );
-  if (res.error) throw res.error;
-  if (!fs.existsSync(baseCfgPath)) {
-    throw new Error(
-      `Failed to generate base BizHawk config at ${baseCfgPath} (exit ${res.status}): ${res.stderr || res.stdout}`,
-    );
-  }
-
-  const raw = fs.readFileSync(baseCfgPath, "utf8").replace(/^\uFEFF/, "");
-  const cfg = JSON.parse(raw);
-  if (!cfg.PreferredCores || typeof cfg.PreferredCores !== "object") {
-    cfg.PreferredCores = {};
-  }
-  cfg.PreferredCores.SNES = snesCore;
-  fs.writeFileSync(finalCfgPath, JSON.stringify(cfg, null, 2), "utf8");
-}
 
 async function callToolJson(srv, name, args = {}) {
   const res = await handleToolCall(name, args, srv);
   const text = res.content?.[0]?.type === "text" ? res.content[0].text : "";
+  if (res.isError) {
+    throw new Error(`${name} returned error: ${text}`);
+  }
   return JSON.parse(text);
 }
 
@@ -109,8 +71,8 @@ async function waitForReady(srv, child, deadlineMs) {
   );
 }
 
-async function main() {
-  const tag = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+async function withSession({ label, rom, cores }, fn) {
+  const tag = `${label}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const baseCfgPath = path.join(os.tmpdir(), `bizhawk-smoke-base-${tag}.ini`);
   const finalCfgPath = path.join(os.tmpdir(), `bizhawk-smoke-cfg-${tag}.ini`);
   const tempFiles = [baseCfgPath, finalCfgPath];
@@ -119,15 +81,23 @@ async function main() {
   let child = null;
 
   try {
-    console.log(`live-smoke: generating temp config (SNES core: ${snesCore})...`);
-    generateConfig(baseCfgPath, finalCfgPath);
+    const coreDesc = Object.entries(cores)
+      .map(([sys, core]) => `${sys}=${core}`)
+      .join(", ");
+    console.log(`live-smoke: [${label}] generating temp config (${coreDesc})...`);
+    generateBizhawkConfig({
+      exe: emuhawkExe,
+      baseCfgPath,
+      finalCfgPath,
+      cores,
+    });
 
     srv = new BizhawkServer({ port: 0, host: "127.0.0.1", timeoutMs: 20_000 });
     await srv.start();
     const addr = srv.getAddress();
     assert.ok(addr && addr.port > 0, "expected ephemeral TCP port");
 
-    console.log(`live-smoke: launching EmuHawk on 127.0.0.1:${addr.port} with ${rom1}...`);
+    console.log(`live-smoke: [${label}] launching EmuHawk on 127.0.0.1:${addr.port} with ${rom}...`);
     child = spawn(
       emuhawkExe,
       [
@@ -135,18 +105,53 @@ async function main() {
         "--socket_ip=127.0.0.1",
         `--socket_port=${addr.port}`,
         `--lua=${bridgeLua}`,
-        rom1,
+        rom,
       ],
       { stdio: "ignore" },
     );
 
-    // 1. bizhawk_get_info / get_info
     const info = await waitForReady(srv, child, READY_DEADLINE_MS);
+    await fn(srv, info);
+  } finally {
+    if (child && child.exitCode === null) {
+      try {
+        child.kill();
+      } catch {}
+    }
+    if (srv) {
+      try {
+        await srv.stop();
+      } catch {}
+    }
+    await sleep(500);
+    for (const f of tempFiles) {
+      try {
+        fs.rmSync(f, { force: true });
+      } catch {}
+    }
+  }
+}
+
+async function runSnesPass() {
+  await withSession({ label: "SNES", rom: rom1, cores: { SNES: snesCore } }, async (srv, info) => {
+    // 1. bizhawk_get_info / get_info
     assert.ok(typeof info.system_id === "string" && info.system_id.length > 0, "expected system_id");
     assert.equal(info.paused, true, "expected emulator to start paused");
     const infoText = (await handleToolCall("bizhawk_get_info", {}, srv)).content[0].text;
     assert.ok(infoText.includes(info.system_id), "bizhawk_get_info should include system_id");
-    console.log(`live-smoke: [1/6] get_info OK (${info.system_id}, frame=${info.framecount}, paused=${info.paused})`);
+    if (info.bizhawk_version !== undefined && info.bizhawk_version !== null) {
+      assert.ok(
+        typeof info.bizhawk_version === "string" && info.bizhawk_version.length > 0,
+        "expected non-empty string bizhawk_version",
+      );
+      assert.ok(
+        infoText.includes(info.bizhawk_version),
+        "bizhawk_get_info should include bizhawk_version when present",
+      );
+    }
+    console.log(
+      `live-smoke: [1/9] get_info OK (${info.system_id}, frame=${info.framecount}, paused=${info.paused}, version=${info.bizhawk_version ?? "unknown"})`,
+    );
 
     // 2. bizhawk_mem_state
     const saved = await callToolJson(srv, "bizhawk_mem_state", { action: "save", name: "smoke" });
@@ -156,7 +161,7 @@ async function main() {
     const loadedFrame = typeof loaded.frame === "number" ? loaded.frame : (await srv.call("get_info")).framecount;
     assert.equal(loadedFrame, savedFrame, `expected frame restored to ${savedFrame}, got ${loadedFrame}`);
     await callToolJson(srv, "bizhawk_mem_state", { action: "delete", name: "smoke" });
-    console.log(`live-smoke: [2/6] bizhawk_mem_state OK (restored frame ${loadedFrame})`);
+    console.log(`live-smoke: [2/9] bizhawk_mem_state OK (restored frame ${loadedFrame})`);
 
     // 3. bizhawk_layers (SNES only)
     if (info.system_id === "SNES") {
@@ -169,9 +174,9 @@ async function main() {
         console.log(`live-smoke: bizhawk_layers warning (${snesCore}): ${setOff.warning}`);
       }
       await callToolJson(srv, "bizhawk_layers", { action: "set", layers: { bg1: true } });
-      console.log("live-smoke: [3/6] bizhawk_layers OK");
+      console.log("live-smoke: [3/9] bizhawk_layers OK");
     } else {
-      console.log(`live-smoke: [3/6] bizhawk_layers SKIP (system_id=${info.system_id})`);
+      console.log(`live-smoke: [3/9] bizhawk_layers SKIP (system_id=${info.system_id})`);
     }
 
     const domains = Array.isArray(info.memory_domains) ? info.memory_domains : [];
@@ -200,9 +205,9 @@ async function main() {
       Array.isArray(scanRes.addresses) && scanRes.addresses.includes(0),
       `expected pattern "${pattern}" in ${scanDomain ?? "current"} to match address 0`,
     );
-    console.log(`live-smoke: [4/6] bizhawk_scan_pattern OK (${pattern} in ${scanDomain ?? "current"})`);
+    console.log(`live-smoke: [4/9] bizhawk_scan_pattern OK (${pattern} in ${scanDomain ?? "current"})`);
 
-    // 5. bizhawk_wait_for
+    // 5. bizhawk_wait_for immediate match
     const waitDomain = domains.includes("WRAM") ? "WRAM" : undefined;
     const v = await srv.call("read8", {
       address: 0,
@@ -217,38 +222,79 @@ async function main() {
     });
     assert.equal(waitRes.matched, true, "expected immediate wait_for match");
     assert.equal(waitRes.frames_elapsed, 0, "expected frames_elapsed === 0");
-    console.log(`live-smoke: [5/6] bizhawk_wait_for OK (value=${v}, frames_elapsed=0)`);
+    console.log(`live-smoke: [5/9] bizhawk_wait_for OK (value=${v}, frames_elapsed=0)`);
 
-    // 6. bizhawk_load_rom (optional second ROM)
+    // 6. bizhawk_wait_for multi-frame timeout
+    const timeoutRes = await callToolJson(srv, "bizhawk_wait_for", {
+      ...(waitDomain ? { domain: waitDomain } : {}),
+      address: 0,
+      width: "u8",
+      op: "eq",
+      value: 0x100,
+      max_frames: 3,
+    });
+    assert.equal(timeoutRes.matched, false, "expected wait_for timeout (matched === false)");
+    assert.equal(timeoutRes.reason, "timeout", "expected wait_for reason === 'timeout'");
+    assert.equal(timeoutRes.frames_elapsed, 3, "expected wait_for frames_elapsed === 3");
+    console.log(
+      `live-smoke: [6/9] bizhawk_wait_for timeout OK (reason=${timeoutRes.reason}, frames_elapsed=${timeoutRes.frames_elapsed})`,
+    );
+
+    // 7. bizhawk_speed
+    const speed = await callToolJson(srv, "bizhawk_speed", { action: "get" });
+    assert.ok(
+      typeof speed.isturbo === "boolean" || speed.isturbo === null,
+      `expected isturbo to be boolean or null, got ${typeof speed.isturbo} (${speed.isturbo})`,
+    );
+    await callToolJson(srv, "bizhawk_speed", { action: "set", percent: 200 });
+    await callToolJson(srv, "bizhawk_speed", { action: "set", percent: 100 });
+    console.log(
+      `live-smoke: [7/9] bizhawk_speed OK (isturbo=${speed.isturbo}, approx_framerate=${speed.approx_framerate}, set 200->100)`,
+    );
+
+    // 8. bizhawk_movie
+    const movie = await callToolJson(srv, "bizhawk_movie", { action: "status" });
+    assert.equal(movie.loaded, false, "expected movie.loaded === false");
+    console.log(`live-smoke: [8/9] bizhawk_movie OK (loaded=${movie.loaded})`);
+
+    // 9. bizhawk_load_rom (optional second ROM)
     if (rom2 && fs.existsSync(rom2)) {
       const loaded2 = await callToolJson(srv, "bizhawk_load_rom", { path: rom2 });
       assert.equal(loaded2.paused, true, "expected paused === true after bizhawk_load_rom");
       const listed = await callToolJson(srv, "bizhawk_mem_state", { action: "list" });
       assert.deepEqual(listed.states, [], "expected bizhawk_mem_state list to be empty after ROM load");
-      console.log(`live-smoke: [6/6] bizhawk_load_rom OK (${rom2})`);
+      console.log(`live-smoke: [9/9] bizhawk_load_rom OK (${rom2})`);
     } else {
-      console.log("live-smoke: [6/6] bizhawk_load_rom SKIP (BIZHAWK_TEST_ROM_2 not set or missing)");
+      console.log("live-smoke: [9/9] bizhawk_load_rom SKIP (BIZHAWK_TEST_ROM_2 not set or missing)");
     }
+  });
+}
 
-    console.log("live-smoke: ALL PASSED");
-  } finally {
-    if (child && child.exitCode === null) {
-      try {
-        child.kill();
-      } catch {}
-    }
-    if (srv) {
-      try {
-        await srv.stop();
-      } catch {}
-    }
-    await sleep(500);
-    for (const f of tempFiles) {
-      try {
-        fs.rmSync(f, { force: true });
-      } catch {}
-    }
+async function runNesPass() {
+  if (!nesRom || !fs.existsSync(nesRom)) {
+    console.log("live-smoke: [NES] SKIP — BIZHAWK_TEST_NES_ROM not set");
+    return;
   }
+
+  await withSession({ label: "NES", rom: nesRom, cores: { NES: "NesHawk" } }, async (srv, info) => {
+    assert.equal(info.system_id, "NES", `expected system_id === 'NES', got ${info.system_id}`);
+    assert.equal(info.debug_supported, true, "expected debug_supported === true on NesHawk");
+    console.log(
+      `live-smoke: [NES] get_info OK (system_id=${info.system_id}, debug_supported=${info.debug_supported}, version=${info.bizhawk_version ?? "unknown"})`,
+    );
+
+    const gotLayers = await callToolJson(srv, "bizhawk_layers", { action: "get" });
+    assert.equal(gotLayers.system, "NES");
+    await callToolJson(srv, "bizhawk_layers", { action: "set", layers: { background: false } });
+    await callToolJson(srv, "bizhawk_layers", { action: "set", layers: { background: true } });
+    console.log("live-smoke: [NES] bizhawk_layers OK (background false->true)");
+  });
+}
+
+async function main() {
+  await runSnesPass();
+  await runNesPass();
+  console.log("live-smoke: ALL PASSED");
 }
 
 main().catch((err) => {

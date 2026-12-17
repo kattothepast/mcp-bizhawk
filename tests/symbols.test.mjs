@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseWlaSym, SymbolTable } from "../dist/symbols.js";
+import {
+  detectSymbolFormat,
+  parseCa65Dbg,
+  parseFceuxNl,
+  parseMesenMlb,
+  parseNocashSym,
+  parseWlaSym,
+  SYMBOL_FORMATS,
+  SymbolTable,
+} from "../dist/symbols.js";
 import { handleToolCall } from "../dist/tools.js";
 
 const SAMPLE_SYM = `; WLA-DX / Asar symbol file
@@ -60,7 +69,7 @@ describe("WLA-DX symbols", () => {
 
     try {
       const loadRes = JSON.parse((await handleToolCall("bizhawk_symbols", { action: "load", path: symPath }, mock, { symbols })).content[0].text);
-      assert.deepEqual(loadRes, { path: symPath, count: 4 });
+      assert.deepEqual(loadRes, { path: symPath, count: 4, format: "wla" });
       assert.equal(mock.calls.length, 0);
 
       const byName = JSON.parse((await handleToolCall("bizhawk_symbols", { action: "lookup", query: "nmi" }, mock, { symbols })).content[0].text);
@@ -126,5 +135,135 @@ describe("WLA-DX symbols", () => {
       () => handleToolCall("bizhawk_disassemble", { symbol: "ALTTPR_NM" }, mock, { symbols }),
       /ALTTPR_NMI/,
     );
+  });
+});
+
+describe("multi-format symbol parsers and detection", () => {
+  it("exports expected SYMBOL_FORMATS", () => {
+    assert.deepEqual(SYMBOL_FORMATS, ["auto", "wla", "nocash", "mlb", "dbg", "nl"]);
+  });
+
+  it("parseNocashSym parses 8-digit, flat, and banked entries, strips comments, and ignores headers", () => {
+    const text = `; Asar --symbols=nocash
+[labels]
+00008000 Reset
+800080C9 FastNMI ; inline comment
+
+00:98AB BankedLabel
+7E:0010 GameMode
+`;
+    assert.deepEqual(parseNocashSym(text), [
+      { name: "Reset", address: 0x00008000 },
+      { name: "FastNMI", address: 0x800080c9 },
+      { name: "BankedLabel", address: 0x0098ab },
+      { name: "GameMode", address: 0x7e0010 },
+    ]);
+  });
+
+  it("parseMesenMlb parses standard, commented, and range entries, skipping comments and empty names", () => {
+    const text = `// Mesen label file
+# hash comment
+
+SnesPrgRom:008000:Reset
+NesPrgRom:C000:NMI:handles vblank:extra
+SnesWorkRam:000010-00001F:GameVars:range comment
+SnesPrgRom:008100::comment only
+SnesPrgRom:008200:
+invalidline
+SnesPrgRom:ZZZZ:BadAddr
+`;
+    assert.deepEqual(parseMesenMlb(text), [
+      { name: "Reset", address: 0x008000 },
+      { name: "NMI", address: 0xc000 },
+      { name: "GameVars", address: 0x000010 },
+    ]);
+  });
+
+  it("parseCa65Dbg parses sym lines with hex and decimal values, skipping imports and incomplete entries", () => {
+    const text = `version\tmajor=2,minor=0
+file\tid=0,name="main.s",size=123
+sym\tid=0,name="Reset",addrsize=absolute,scope=0,val=0x8000,seg=0,type=lab
+sym id=1,name="ConstDec",addrsize=zeropage,val=42,type=equ
+sym\tid=2,name="Imported",addrsize=absolute,type=imp,val=0x1234
+sym\tid=3,name="NoVal",type=lab
+sym\tid=4,val=0x9000,type=lab
+sym\tid=5,name="",val=0x9001,type=lab
+  sym\tid=6,name="Indented",val=0x9002,type=lab
+`;
+    assert.deepEqual(parseCa65Dbg(text), [
+      { name: "Reset", address: 0x8000 },
+      { name: "ConstDec", address: 42 },
+    ]);
+  });
+
+  it("parseFceuxNl parses entries with or without trailing comments, skipping blanks and comments", () => {
+    const text = `; FCEUX namelist
+// another comment
+# hash comment
+
+$8000#Reset#entry point
+$C000#NMI
+$FFFA#VecNMI#comment#with#hashes
+$8100##no name
+$8200#
+not_a_symbol
+`;
+    assert.deepEqual(parseFceuxNl(text), [
+      { name: "Reset", address: 0x8000 },
+      { name: "NMI", address: 0xc000 },
+      { name: "VecNMI", address: 0xfffa },
+    ]);
+  });
+
+  it("detectSymbolFormat inspects extension first, then content heuristics", () => {
+    assert.equal(detectSymbolFormat("game.mlb", "00:8000 Wla"), "mlb");
+    assert.equal(detectSymbolFormat("GAME.MLB", ""), "mlb");
+    assert.equal(detectSymbolFormat("game.dbg", ""), "dbg");
+    assert.equal(detectSymbolFormat("game.NL", ""), "nl");
+
+    assert.equal(detectSymbolFormat("game.sym", "[LABELS]\n00008000 Foo\n"), "wla");
+    assert.equal(detectSymbolFormat("game.sym", "00:8000 Foo\n"), "wla");
+    assert.equal(detectSymbolFormat("game.txt", "sym\tid=0,name=\"Foo\",val=0x8000\n"), "dbg");
+    assert.equal(detectSymbolFormat("game.txt", "$8000#Reset#comment\n"), "nl");
+    assert.equal(detectSymbolFormat("game.txt", "SnesPrgRom:008000:Reset\n"), "mlb");
+    assert.equal(detectSymbolFormat("game.sym", "00008000 Reset\n"), "nocash");
+    assert.equal(detectSymbolFormat("game.sym", "; empty file\n"), "wla");
+  });
+
+  it("SymbolTable.loadFile auto-detects by extension/content, accepts explicit format, and rejects invalid format", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bh-sym-fmt-"));
+    const symbols = new SymbolTable();
+    try {
+      const mlbPath = path.join(tmp, "game.mlb");
+      fs.writeFileSync(mlbPath, "SnesPrgRom:008000:Reset\n");
+      assert.deepEqual(symbols.loadFile(mlbPath), { path: mlbPath, count: 1, format: "mlb" });
+      assert.equal(symbols.resolve("Reset"), 0x008000);
+
+      const dbgPath = path.join(tmp, "game.dbg");
+      fs.writeFileSync(dbgPath, "sym\tid=0,name=\"Main\",val=0x8100,type=lab\n");
+      assert.deepEqual(symbols.loadFile(dbgPath), { path: dbgPath, count: 1, format: "dbg" });
+      assert.equal(symbols.resolve("Main"), 0x8100);
+
+      const nlPath = path.join(tmp, "game.nl");
+      fs.writeFileSync(nlPath, "$C000#NMI#vblank\n");
+      assert.deepEqual(symbols.loadFile(nlPath), { path: nlPath, count: 1, format: "nl" });
+      assert.equal(symbols.resolve("NMI"), 0xc000);
+
+      const nocashPath = path.join(tmp, "nocash.sym");
+      fs.writeFileSync(nocashPath, "00008000 Boot\n");
+      assert.deepEqual(symbols.loadFile(nocashPath), { path: nocashPath, count: 1, format: "nocash" });
+      assert.equal(symbols.resolve("Boot"), 0x00008000);
+
+      // Explicit format overrides extension
+      const overridePath = path.join(tmp, "override.mlb");
+      fs.writeFileSync(overridePath, "00008000 BootOverride\n");
+      assert.deepEqual(symbols.loadFile(overridePath, "nocash"), { path: overridePath, count: 1, format: "nocash" });
+      assert.equal(symbols.resolve("BootOverride"), 0x00008000);
+
+      // Explicit invalid format throws
+      assert.throws(() => symbols.loadFile(mlbPath, "bogus"), /Invalid symbol format/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
