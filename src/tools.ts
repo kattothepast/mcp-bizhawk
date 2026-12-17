@@ -22,6 +22,7 @@ export interface ToolOptions {
 export interface BizhawkClient {
   call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   getSystemId(): string | null;
+  setSystemId?(id: string | null): void;
 }
 
 const VALID_BUTTONS = [
@@ -759,6 +760,52 @@ const TOOLS: Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "bizhawk_mem_state",
+    description:
+      "Manage fast in-memory BizHawk savestates (save, load, list, delete) for rapid rollback and branching without touching disk. Up to 16 named states are retained in RAM; saving an existing name overwrites it. States are cleared on ROM load or Lua script reload.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["save", "load", "list", "delete"], description: "Operation to perform." },
+        name: { type: "string", description: "State name. Optional for 'save' (defaults to 'state-N'); required for 'load' and single 'delete'." },
+        all: { type: "boolean", description: "For 'delete'. Set true to delete all in-memory states." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bizhawk_layers",
+    description:
+      "Get or toggle PPU/graphics layers on SNES (bg1-bg4, obj1-obj4; requires the BSNES core in BizHawk 2.11 as BSNESv115+ and Snes9x ignore setlayer) or NES (background, sprites) for visual debugging. Other systems return an error listing supported systems.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["get", "set"], description: "'get' returns all layer states; 'set' toggles specified layers." },
+        layers: {
+          type: "object",
+          additionalProperties: { type: "boolean" },
+          description: "For 'set'. Map of layer name to boolean visibility (e.g. { bg1: false, obj1: true }).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bizhawk_load_rom",
+    description:
+      "Load a ROM file into the running BizHawk instance. Clears active breakpoints, memory snapshots, and in-memory savestates from the previous ROM, preserves paused state, and returns the new system ID, ROM name, framecount, and paused flag.",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: {
+        path: { type: "string", description: "Absolute path to the ROM file to open." },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 type ContentBlock =
@@ -836,6 +883,7 @@ export async function handleToolCall(
           rom_hash?: string;
           framecount?: number;
           paused?: boolean;
+          debug_supported?: boolean;
           memory_domains?: string[];
           current_memory_domain?: string;
           capabilities?: Record<string, boolean>;
@@ -848,6 +896,13 @@ export async function handleToolCall(
         ];
         if (typeof r.paused === "boolean") {
           lines.push(`Paused:     ${r.paused}`);
+        }
+        if (r.debug_supported === false) {
+          const rec =
+            r.system_id === "SNES" ? "BSNESv115+" :
+            r.system_id === "NES" ? "NesHawk" :
+            "a core with debug/register interfaces";
+          lines.push(`Note:       Current core lacks debug interfaces (registers/breakpoints/disassembly). Switch ${r.system_id ?? "the system"} to ${rec} to enable debugging.`);
         }
         if (r.memory_domains?.length) {
           lines.push("");
@@ -1385,6 +1440,79 @@ export async function handleToolCall(
           throw new Error("bizhawk_symbols(action='lookup') requires 'query' or a non-negative integer 'address'");
         }
         throw new Error(`bizhawk_symbols requires action load, clear, status, or lookup (got ${String(p.action)})`);
+      }
+
+      case "bizhawk_mem_state": {
+        if (p.action === "save") {
+          const params: Record<string, unknown> = {};
+          if (typeof p.name === "string" && p.name.length > 0) params.name = p.name;
+          const r = await bh.call<{ name: string; frame?: number }>("mem_state_save", params);
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "load") {
+          if (typeof p.name !== "string" || p.name.length === 0) {
+            throw new Error("bizhawk_mem_state(action='load') requires 'name'");
+          }
+          const r = await bh.call<{ name: string; frame?: number }>("mem_state_load", { name: p.name });
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "list") {
+          const r = await bh.call<{ states?: Array<{ name: string; frame?: number }> }>("mem_state_list");
+          return ok(JSON.stringify({ states: Array.isArray(r.states) ? r.states : [] }));
+        }
+        if (p.action === "delete") {
+          if (p.all !== true && (typeof p.name !== "string" || p.name.length === 0)) {
+            throw new Error("bizhawk_mem_state(action='delete') requires 'name' or 'all: true'");
+          }
+          const params: Record<string, unknown> = p.all === true ? { all: true } : { name: p.name };
+          const r = await bh.call<{ deleted?: string[]; remaining?: number }>("mem_state_delete", params);
+          return ok(JSON.stringify({
+            deleted: Array.isArray(r.deleted) ? r.deleted : [],
+            remaining: r.remaining ?? 0,
+          }));
+        }
+        throw new Error(`bizhawk_mem_state requires action save, load, list, or delete (got ${String(p.action)})`);
+      }
+
+      case "bizhawk_layers": {
+        if (p.action === "get") {
+          const r = await bh.call<{ system: string; layers: Record<string, boolean> }>("layers_get");
+          return ok(JSON.stringify(r));
+        }
+        if (p.action === "set") {
+          if (!p.layers || typeof p.layers !== "object" || Array.isArray(p.layers)) {
+            throw new Error("bizhawk_layers(action='set') requires 'layers' object mapping layer names to booleans");
+          }
+          const entries = Object.entries(p.layers as Record<string, unknown>);
+          if (entries.length === 0) {
+            throw new Error("bizhawk_layers(action='set') requires at least one layer entry");
+          }
+          for (const [k, v] of entries) {
+            if (typeof v !== "boolean") {
+              throw new Error(`bizhawk_layers(action='set'): layer '${k}' value must be a boolean`);
+            }
+          }
+          const r = await bh.call<{ system: string; layers: Record<string, boolean> }>("layers_set", { layers: p.layers });
+          return ok(JSON.stringify(r));
+        }
+        throw new Error(`bizhawk_layers requires action get or set (got ${String(p.action)})`);
+      }
+
+      case "bizhawk_load_rom": {
+        if (typeof p.path !== "string" || p.path.length === 0) {
+          throw new Error("bizhawk_load_rom requires a non-empty 'path'");
+        }
+        if (!fs.existsSync(p.path)) {
+          throw new Error(`ROM file not found: ${p.path}`);
+        }
+        const r = await bh.call<{
+          system_id?: string;
+          rom_name?: string;
+          framecount?: number;
+          paused?: boolean;
+        }>("load_rom", { path: p.path });
+        bh.setSystemId?.(r.system_id ?? null);
+        return ok(JSON.stringify(r));
       }
 
       default:
