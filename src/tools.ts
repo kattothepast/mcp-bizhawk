@@ -547,6 +547,28 @@ const TOOLS: Tool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "bizhawk_write_layout",
+    description:
+      "PURPOSE: Write one or more named fields in a memory layout group in a single bridge round-trip. " +
+      "USAGE: Prefer this over calling bizhawk_write8/16/32 when a layout exists (e.g. setting `rupees`, `hp`, or `hookshot` in `alttpr`). " +
+      "BEHAVIOR: DESTRUCTIVE TO LIVE MEMORY: overwrites the resolved addresses. Validates layout, group, field names, width integer range, and `system` against `emu.getsystemid()` before writing anything. " +
+      "RETURNS: JSON object `{ written: { [name]: number } }` (addresses are not echoed).",
+    inputSchema: {
+      type: "object",
+      required: ["layout", "group", "values"],
+      properties: {
+        layout: { type: "string", description: "Layout name (as returned by bizhawk_list_layouts)." },
+        group: { type: "string", description: "Group name within the layout." },
+        values: {
+          type: "object",
+          additionalProperties: { type: "integer", minimum: 0 },
+          description: "Map of field name to non-negative integer value (must fit the field's width).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 
   // ── Save state ─────────────────────────────────────────────────────────
 
@@ -1082,6 +1104,57 @@ export async function handleToolCall(
         content.push({ type: "text", text: JSON.stringify(payload) });
         if (imageBlock) content.push(imageBlock);
         return { content };
+      }
+
+      case "bizhawk_write_layout": {
+        const layoutName = p.layout as string;
+        const groupName = p.group as string;
+        const rawValues = p.values;
+        if (typeof rawValues !== "object" || rawValues === null || Array.isArray(rawValues)) {
+          throw new Error("bizhawk_write_layout requires 'values' as an object mapping field names to integers");
+        }
+        const entries = Object.entries(rawValues as Record<string, unknown>);
+        if (entries.length === 0) {
+          throw new Error("bizhawk_write_layout requires at least one field in 'values'");
+        }
+
+        const loaded = loadLayouts(layoutsDir);
+        const { layout, group } = resolveLayoutGroup(loaded, layoutName, groupName);
+
+        const fieldMap = new Map(group.fields.map((f) => [f.name, f]));
+        const widthMax = (w: string): number => (w === "u8" ? 0xff : w.startsWith("u16") ? 0xffff : 0xffffffff);
+        const writes: { domain: string; address: number; width: string; value: number }[] = [];
+        const written: Record<string, number> = {};
+
+        for (const [fieldName, val] of entries) {
+          const def = fieldMap.get(fieldName);
+          if (!def) {
+            const avail = group.fields.map((f) => f.name).join(", ");
+            throw new Error(`Unknown field "${fieldName}" in layout "${layout.name}" group "${groupName}". Available fields: ${avail || "(none)"}.`);
+          }
+          const max = widthMax(def.width);
+          if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > max) {
+            throw new Error(`Value ${String(val)} for field "${fieldName}" (${def.width}) must be an integer in 0..${max}.`);
+          }
+          writes.push({ domain: def.domain, address: def.address, width: def.width, value: val });
+          written[fieldName] = val;
+        }
+
+        if (layout.system !== undefined) {
+          let activeSystem = bh.getSystemId();
+          if (activeSystem === null) {
+            const info = await bh.call<{ system_id?: string }>("get_info");
+            activeSystem = info.system_id ?? null;
+          }
+          if (activeSystem && activeSystem !== layout.system) {
+            throw new Error(
+              `System mismatch for layout "${layout.name}": expected "${layout.system}", loaded core is "${activeSystem}". No memory was written.`,
+            );
+          }
+        }
+
+        await bh.call<{ written: number }>("write_fields", { writes });
+        return ok(JSON.stringify({ written }));
       }
 
       case "bizhawk_save_state": {

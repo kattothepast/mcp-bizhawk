@@ -127,24 +127,60 @@ Edit `claude_desktop_config.json`:
 {
   "mcpServers": {
     "bizhawk": {
-      "command": "mcp-bizhawk"
+      "command": "node",
+      "args": ["C:/Users/cody/Projects/bizhawk-mcp/mcp/dist/index.js"]
     }
   }
 }
 ```
 
-Restart Claude Desktop after editing.
+Restart Claude Desktop (or your MCP client) after editing.
 
 ### Other MCP clients
 
-The server speaks standard MCP over stdio. Run `mcp-bizhawk` and connect any MCP client to its stdio.
+The server speaks standard MCP over stdio. Run `node dist/index.js` (or `mcp-bizhawk` if installed globally) and connect any MCP client to its stdio.
 
 ## Configuration
 
-| Env var        | Default       | Purpose                              |
-|----------------|---------------|--------------------------------------|
-| `BIZHAWK_HOST` | `127.0.0.1`   | TCP host to listen on for BizHawk    |
-| `BIZHAWK_PORT` | `8766`        | TCP port to listen on for BizHawk    |
+| Env var           | Default     | Purpose                                                           |
+|-------------------|-------------|-------------------------------------------------------------------|
+| `BIZHAWK_HOST`    | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
+| `BIZHAWK_PORT`    | `8766`      | TCP port to listen on for BizHawk                                 |
+| `BIZHAWK_LAYOUTS` | `./layouts` | Directory containing `*.json` memory layout files                 |
+| `BIZHAWK_SYMBOLS` | *(unset)*   | Optional WLA-DX / Asar / RGBDS `.sym` file to load on startup     |
+
+## Fork additions (vs. upstream `dmang-dev/mcp-bizhawk` 0.2.0)
+
+This fork preserves upstream's inverted-socket architecture and MIT license, and adds:
+
+- **Hold-while-idle:** `lua/bridge.lua` pauses on load (`client.pause()`) and calls `emu.yield()` when paused so the game never drifts while an agent thinks. `bizhawk_frame_advance` and `bizhawk_play_input_sequence` unpause temporarily, step, and restore pause automatically (and stop early if a `pause_on_hit` breakpoint fires).
+- **Inline screenshots:** `bizhawk_screenshot` accepts an optional `path` (defaulting to the OS temp directory) and returns the PNG inline as an MCP image block (1.5 MiB / `1572864`-byte cap; oversize or missing files omit the image and report the reason).
+- **Scaled playback timeout:** `bizhawk_play_input_sequence` timeout scales as `max(10000, 1000 + frames * 50)` ms.
+- **On-disk memory layouts:** Shipped `layouts/template.json` and `layouts/alttpr.json` (groups: `core`, `link`, `vitals`, `items`, `equipment`, `progress`). Game knowledge stays out of the standing MCP tool list until requested.
+- **Debugging & RAM hunting:** Registers, disassembly, bus-level `exec`/`read`/`write` breakpoints with optional `value`/`mask`/`op` filters and 200-entry ring buffer, Lua-side memory snapshots/diff, and WLA-DX `.sym` symbol loading/annotation.
+- **On-demand agent skill:** [`docs/skills/bizhawk-alttpr/SKILL.md`](docs/skills/bizhawk-alttpr/SKILL.md) documents the low-token ALTTPR debugging workflow.
+
+### Additional tools
+
+| Tool | Description |
+|------|-------------|
+| `bizhawk_list_layouts` | List loaded layout names, `system`, and group names (plus any parse `errors`) |
+| `bizhawk_observe` | Read one layout group in a single round-trip (optional `screenshot: true`) |
+| `bizhawk_write_layout` | Write one or more named fields in a layout group in a single round-trip |
+| `bizhawk_get_registers` | Read CPU registers/flags (optional `names` filter) plus executed cycle count |
+| `bizhawk_set_register` | Write an integer value to a named CPU register or flag |
+| `bizhawk_disassemble` | Disassemble 1–64 instructions from `address` or loaded `symbol` |
+| `bizhawk_set_breakpoint` | `add` / `remove` bus `exec`/`read`/`write` breakpoints (`symbol`, `value`/`mask`/`op`, `once`, `pause_on_hit`) |
+| `bizhawk_list_breakpoints` | List active breakpoints and `event.availableScopes()` |
+| `bizhawk_get_breakpoint_hits` | Read/drain recorded hit snapshots (`limit` 1–200, `clear` default `true`, symbol-annotated) |
+| `bizhawk_memory_snapshot` | `save` / `diff` / `list` / `delete` in-memory Lua RAM snapshots (`changed`/`increased`/`decreased`/`unchanged`) |
+| `bizhawk_symbols` | `load` / `clear` / `status` / `lookup` WLA-DX / Asar / RGBDS `.sym` labels |
+
+### BizHawk 2.11 SNES core note
+
+BizHawk 2.11 defaults SNES to **`Snes9x`**, which does **not** expose registers, disassembly, or memory callbacks. For debugging tools (`bizhawk_get_registers`, `bizhawk_disassemble`, `bizhawk_set_breakpoint`), switch **Config → Preferred Cores → SNES → `BSNESv115+`** before loading a ROM.
+
+*(Note: BizHawk Lua callbacks capture exact `addr`, `val`, and `registers` at the hit instant, while `pause_on_hit` pauses at the **end of the current frame**.)*
 
 ## Tools
 
@@ -213,6 +249,8 @@ If you're unsure, run a probe: `bizhawk_press_buttons {"A": true}` and watch the
 
 ```bash
 npm install
+npm run build    # compile TypeScript to dist/
+npm test         # run Node unit tests (no ROM or EmuHawk required)
 npm run dev      # tsc --watch — autobuilds on src/ changes
 ```
 

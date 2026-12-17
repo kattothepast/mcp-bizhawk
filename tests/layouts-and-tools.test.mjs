@@ -299,4 +299,64 @@ describe("layouts and tools", () => {
       assert.match(resBig.content[0].text, /Image omitted/);
     });
   });
+
+  it("loads the shipped alttpr.json layout with all 6 groups and zero errors", () => {
+    const loaded = loadLayouts(defaultLayoutsDir());
+    assert.deepEqual(loaded.errors, []);
+    const alttpr = loaded.layouts.get("alttpr");
+    assert.ok(alttpr, "alttpr layout should exist");
+    assert.equal(alttpr.system, "SNES");
+    assert.deepEqual(Object.keys(alttpr.groups), ["core", "link", "vitals", "items", "equipment", "progress"]);
+    assert.equal(alttpr.groups.items.fields.length, 20);
+  });
+
+  it("bizhawk_write_layout validates fields, width range, and system before writing", async () => {
+    await withTempDir(async (dir) => {
+      fs.writeFileSync(path.join(dir, "good.json"), JSON.stringify(VALID_LAYOUT));
+      const mock = makeMockClient({ systemId: "SNES", handler: () => ({ written: 2 }) });
+
+      await assert.rejects(
+        () => handleToolCall("bizhawk_write_layout", { layout: "sample_snes", group: "link", values: {} }, mock, { layoutsDir: dir }),
+        /at least one field/i,
+      );
+      await assert.rejects(
+        () => handleToolCall("bizhawk_write_layout", { layout: "sample_snes", group: "link", values: { nope: 1 } }, mock, { layoutsDir: dir }),
+        /hp.*rupees.*be_word/,
+      );
+      await assert.rejects(
+        () => handleToolCall("bizhawk_write_layout", { layout: "sample_snes", group: "link", values: { hp: 300 } }, mock, { layoutsDir: dir }),
+        /0\.\.255/,
+      );
+      await assert.rejects(
+        () => handleToolCall("bizhawk_write_layout", { layout: "sample_snes", group: "link", values: { rupees: -1 } }, mock, { layoutsDir: dir }),
+        /0\.\.65535/,
+      );
+      assert.equal(mock.calls.length, 0);
+
+      const nesMock = makeMockClient({ systemId: "NES" });
+      await assert.rejects(
+        () => handleToolCall("bizhawk_write_layout", { layout: "sample_snes", group: "link", values: { hp: 24 } }, nesMock, { layoutsDir: dir }),
+        /SNES.*NES/,
+      );
+      assert.equal(nesMock.calls.length, 0);
+
+      const res = await handleToolCall(
+        "bizhawk_write_layout",
+        { layout: "sample_snes", group: "link", values: { hp: 24, rupees: 999 } },
+        mock,
+        { layoutsDir: dir },
+      );
+      assert.equal(mock.calls.length, 1);
+      assert.deepEqual(mock.calls[0], {
+        method: "write_fields",
+        params: {
+          writes: [
+            { domain: "WRAM", address: 0x09c6, width: "u8", value: 24 },
+            { domain: "WRAM", address: 0x09c8, width: "u16le", value: 999 },
+          ],
+        },
+      });
+      assert.deepEqual(JSON.parse(res.content[0].text), { written: { hp: 24, rupees: 999 } });
+    });
+  });
 });

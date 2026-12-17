@@ -76,7 +76,9 @@ local CAPS = {
     memory_read_u32_be = memory and has(memory, "read_u32_be"),
     memory_write_u8    = memory and has(memory, "write_u8"),
     memory_write_u16_le = memory and has(memory, "write_u16_le"),
+    memory_write_u16_be = memory and has(memory, "write_u16_be"),
     memory_write_u32_le = memory and has(memory, "write_u32_le"),
+    memory_write_u32_be = memory and has(memory, "write_u32_be"),
     memory_get_memorydomain_list   = memory and has(memory, "getmemorydomainlist"),
     memory_get_current_memorydomain = memory and has(memory, "getcurrentmemorydomain"),
     memory_use_memory_domain       = memory and has(memory, "usememorydomain"),
@@ -258,6 +260,59 @@ local function cmd_read_fields(p)
         values = values,
         screenshot_error = screenshot_error,
     }
+end
+
+local function field_width_writer(width)
+    if     width == "u8"    then return 1, 0xFF,       CAPS.memory_write_u8 and memory.write_u8 or nil
+    elseif width == "u16le" then return 2, 0xFFFF,     CAPS.memory_write_u16_le and memory.write_u16_le or nil
+    elseif width == "u16be" then return 2, 0xFFFF,     CAPS.memory_write_u16_be and memory.write_u16_be or nil
+    elseif width == "u32le" then return 4, 0xFFFFFFFF, CAPS.memory_write_u32_le and memory.write_u32_le or nil
+    elseif width == "u32be" then return 4, 0xFFFFFFFF, CAPS.memory_write_u32_be and memory.write_u32_be or nil
+    else error("width must be one of u8, u16le, u16be, u32le, u32be (got " .. tostring(width) .. ")") end
+end
+
+local function cmd_write_fields(p)
+    local writes = assert(p.writes, "writes required (array of {domain, address, width, value})")
+    if type(writes) ~= "table" then error("writes must be an array") end
+
+    -- Validate all entries before mutating memory
+    local resolved = {}
+    for i, w in ipairs(writes) do
+        if type(w) ~= "table" then error("writes[" .. i .. "] must be an object") end
+        local domain = assert(w.domain, "writes[" .. i .. "].domain required")
+        local addr   = assert(w.address, "writes[" .. i .. "].address required")
+        local width  = assert(w.width, "writes[" .. i .. "].width required")
+        local val    = assert(w.value, "writes[" .. i .. "].value required")
+        if type(addr) ~= "number" or addr < 0 or math.floor(addr) ~= addr then
+            error("writes[" .. i .. "].address must be a non-negative integer")
+        end
+        local wsize, wmax, writer = field_width_writer(width)
+        if not writer then
+            error("memory writer for width " .. tostring(width) .. " is not available on this BizHawk build")
+        end
+        if type(val) ~= "number" or math.floor(val) ~= val or val < 0 or val > wmax then
+            error(string.format("writes[%d].value %s out of range for %s (0..%d)", i, tostring(val), width, wmax))
+        end
+        in_domain(domain, function()
+            if CAPS.memory_get_memorydomainsize then
+                local size = memory.getmemorydomainsize(domain)
+                if addr + wsize > size then
+                    error(string.format(
+                        "address 0x%X (%d) with width %s (%d bytes) exceeds domain %s size (%d bytes)",
+                        addr, addr, width, wsize, domain, size
+                    ))
+                end
+            end
+        end)
+        resolved[i] = { domain = domain, addr = addr, writer = writer, val = val }
+    end
+
+    for _, r in ipairs(resolved) do
+        in_domain(r.domain, function()
+            r.writer(r.addr, r.val)
+        end)
+    end
+    return { written = #resolved }
 end
 
 local function cmd_read8(p)
@@ -1193,6 +1248,7 @@ local HANDLERS = {
     ping                 = cmd_ping,
     get_info             = cmd_get_info,
     read_fields          = cmd_read_fields,
+    write_fields         = cmd_write_fields,
     read8                = cmd_read8,
     read16               = cmd_read16,
     read32               = cmd_read32,

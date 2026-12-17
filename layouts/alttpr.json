@@ -1,0 +1,100 @@
+{
+  "name": "alttpr",
+  "description": "Starter layout for vanilla-stable A Link to the Past / ALTTPR WRAM and SRAM-mirror fields. Addresses are 0-based BizHawk SNES WRAM offsets ($7E:0000 -> 0x0000, $7E:F340 -> 0xF340). Edit or duplicate for fork-specific/customizer flags.",
+  "system": "SNES",
+  "groups": {
+    "core": {
+      "description": "Game mode, frame counter, overworld area, and underworld room.",
+      "fields": [
+        { "name": "module", "domain": "WRAM", "address": 16, "width": "u8" },
+        { "name": "submodule", "domain": "WRAM", "address": 17, "width": "u8" },
+        { "name": "frame_counter", "domain": "WRAM", "address": 26, "width": "u8" },
+        { "name": "indoors", "domain": "WRAM", "address": 27, "width": "u8" },
+        { "name": "overworld_area", "domain": "WRAM", "address": 138, "width": "u8" },
+        { "name": "room_id", "domain": "WRAM", "address": 160, "width": "u16le" },
+        { "name": "quadrant", "domain": "WRAM", "address": 169, "width": "u8" },
+        { "name": "dungeon_id", "domain": "WRAM", "address": 1036, "width": "u8" }
+      ]
+    },
+    "link": {
+      "description": "Link coordinates, facing direction, action state, layer, and equipped Y-item.",
+      "fields": [
+        { "name": "y", "domain": "WRAM", "address": 32, "width": "u16le" },
+        { "name": "x", "domain": "WRAM", "address": 34, "width": "u16le" },
+        { "name": "z", "domain": "WRAM", "address": 36, "width": "u16le" },
+        { "name": "direction", "domain": "WRAM", "address": 47, "width": "u8" },
+        { "name": "state", "domain": "WRAM", "address": 93, "width": "u8" },
+        { "name": "layer", "domain": "WRAM", "address": 238, "width": "u8" },
+        { "name": "equipped_item", "domain": "WRAM", "address": 514, "width": "u8" },
+        { "name": "invincibility_timer", "domain": "WRAM", "address": 891, "width": "u8" }
+      ]
+    },
+    "vitals": {
+      "description": "Rupees, HP (8 per heart), magic (0..128), small keys, heart pieces, and world (0x00=LW, 0x40=DW).",
+      "fields": [
+        { "name": "rupees_target", "domain": "WRAM", "address": 62304, "width": "u16le" },
+        { "name": "rupees", "domain": "WRAM", "address": 62306, "width": "u16le" },
+        { "name": "heart_pieces", "domain": "WRAM", "address": 62315, "width": "u8" },
+        { "name": "max_hp", "domain": "WRAM", "address": 62316, "width": "u8" },
+        { "name": "hp", "domain": "WRAM", "address": 62317, "width": "u8" },
+        { "name": "magic", "domain": "WRAM", "address": 62318, "width": "u8" },
+        { "name": "small_keys", "domain": "WRAM", "address": 62319, "width": "u8" },
+        { "name": "magic_capacity", "domain": "WRAM", "address": 62331, "width": "u8" },
+        { "name": "world", "domain": "WRAM", "address": 62410, "width": "u8" }
+      ]
+    },
+    "items": {
+      "description": "Y-button inventory slots ($7E:F340..$7E:F353).",
+      "fields": [
+        { "name": "bow", "domain": "WRAM", "address": 62272, "width": "u8" },
+        { "name": "boomerang", "domain": "WRAM", "address": 62273, "width": "u8" },
+        { "name": "hookshot", "domain": "WRAM", "address": 62274, "width": "u8" },
+        { "name": "bombs", "domain": "WRAM", "address": 62275, "width": "u8" },
+        { "name": "powder", "domain": "WRAM", "address": 62276, "width": "u8" },
+        { "name": "fire_rod", "domain": "WRAM", "address": 62277, "width": "u8" },
+        { "name": "ice_rod", "domain": "WRAM", "address": 62278, "width": "u8" },
+        { "name": "bombos", "domain": "WRAM", "address": 62279, "width": "u8" },
+        { "name": "ether", "domain": "WRAM", "address": 62280, "width": "u8" },
+        { "name": "quake", "domain": "WRAM", "address": 62281, "width": "u8" },
+        { "name": "lamp", "domain": "WRAM", "address": 62282, "width": "u8" },
+        { "name": "hammer", "domain": "WRAM", "address": 62283, "width": "u8" },
+        { "name": "flute", "domain": "WRAM", "address": 62284, "width": "u8" },
+        { "name": "net", "domain": "WRAM", "address": 62285, "width": "u8" },
+        { "name": "book", "domain": "WRAM", "address": 62286, "width": "u8" },
+        { "name": "bottle_slot", "domain": "WRAM", "address": 62287, "width": "u8" },
+        { "name": "somaria", "domain": "WRAM", "address": 62288, "width": "u8" },
+        { "name": "byrna", "domain": "WRAM", "address": 62289, "width": "u8" },
+        { "name": "cape", "domain": "WRAM", "address": 62290, "width": "u8" },
+        { "name": "mirror", "domain": "WRAM", "address": 62291, "width": "u8" }
+      ]
+    },
+    "equipment": {
+      "description": "Passive equipment, sword/shield/armor tiers, and bottle contents ($7E:F354..$7E:F35F).",
+      "fields": [
+        { "name": "gloves", "domain": "WRAM", "address": 62292, "width": "u8" },
+        { "name": "boots", "domain": "WRAM", "address": 62293, "width": "u8" },
+        { "name": "flippers", "domain": "WRAM", "address": 62294, "width": "u8" },
+        { "name": "moon_pearl", "domain": "WRAM", "address": 62295, "width": "u8" },
+        { "name": "sword", "domain": "WRAM", "address": 62297, "width": "u8" },
+        { "name": "shield", "domain": "WRAM", "address": 62298, "width": "u8" },
+        { "name": "armor", "domain": "WRAM", "address": 62299, "width": "u8" },
+        { "name": "bottle_1", "domain": "WRAM", "address": 62300, "width": "u8" },
+        { "name": "bottle_2", "domain": "WRAM", "address": 62301, "width": "u8" },
+        { "name": "bottle_3", "domain": "WRAM", "address": 62302, "width": "u8" },
+        { "name": "bottle_4", "domain": "WRAM", "address": 62303, "width": "u8" }
+      ]
+    },
+    "progress": {
+      "description": "Big keys, pendants, crystals, and top-level progression flags ($7E:F366..$7E:F3C9).",
+      "fields": [
+        { "name": "big_keys_1", "domain": "WRAM", "address": 62310, "width": "u8" },
+        { "name": "big_keys_2", "domain": "WRAM", "address": 62311, "width": "u8" },
+        { "name": "pendants", "domain": "WRAM", "address": 62324, "width": "u8" },
+        { "name": "crystals", "domain": "WRAM", "address": 62330, "width": "u8" },
+        { "name": "game_state", "domain": "WRAM", "address": 62405, "width": "u8" },
+        { "name": "progress_1", "domain": "WRAM", "address": 62406, "width": "u8" },
+        { "name": "progress_2", "domain": "WRAM", "address": 62409, "width": "u8" }
+      ]
+    }
+  }
+}
