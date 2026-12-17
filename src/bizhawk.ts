@@ -22,6 +22,11 @@ interface PendingCmd {
   reject:  (err: Error) => void;
 }
 
+export function computePlayInputTimeout(frameCount: number, baseTimeoutMs = 10000): number {
+  const safeFrames = Number.isFinite(frameCount) && frameCount > 0 ? frameCount : 0;
+  return Math.max(baseTimeoutMs, 1000 + safeFrames * 50);
+}
+
 export interface BizhawkOptions {
   /** TCP host to listen on. Default 127.0.0.1. */
   host?: string;
@@ -72,6 +77,28 @@ export class BizhawkServer {
     return this.bridgeReady;
   }
   private bridgeReady = false;
+  private systemId: string | null = null;
+
+  getAddress(): { host: string; port: number } | null {
+    const addr = this.server?.address();
+    if (!addr || typeof addr === "string") return null;
+    return { host: addr.address, port: addr.port };
+  }
+
+  getSystemId(): string | null {
+    return this.systemId;
+  }
+
+  setSystemId(id: string | null): void {
+    this.systemId = id;
+  }
+
+  getTimeoutForCall(method: string, params: Record<string, unknown> = {}): number {
+    if (method === "play_input_sequence" && Array.isArray(params.frames)) {
+      return computePlayInputTimeout(params.frames.length, this.timeoutMs);
+    }
+    return this.timeoutMs;
+  }
 
   /** Start listening. Resolves once the listen socket is bound. */
   async start(): Promise<void> {
@@ -87,6 +114,12 @@ export class BizhawkServer {
   }
 
   stop(): void {
+    const err = new Error("BizHawk server stopped");
+    for (const p of this.queue) p.reject(err);
+    this.queue = [];
+    for (const p of this.inflight.values()) p.reject(err);
+    this.inflight.clear();
+    this.awaitingResult = false;
     this.client?.destroy();
     this.client = null;
     this.server?.close();
@@ -105,6 +138,7 @@ export class BizhawkServer {
     this.buf = "";
     this.awaitingResult = false;
     this.bridgeReady = false;
+    this.systemId = null;
 
     // CRITICAL: disable Nagle. Bridge's socketServerResponse has a 5ms timeout;
     // our 5-byte NONE replies get coalesced by Nagle for up to 200ms otherwise,
@@ -116,6 +150,7 @@ export class BizhawkServer {
     sock.on("close", () => {
       process.stderr.write("[mcp-bizhawk] BizHawk client disconnected\n");
       this.client = null;
+      this.systemId = null;
       // Leave inflight commands hanging — they'll time out cleanly.
     });
     sock.on("error", (err) => {
@@ -233,6 +268,7 @@ export class BizhawkServer {
 
   /** Enqueue a command and return a promise that resolves when BizHawk replies. */
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const timeoutMs = this.getTimeoutForCall(method, params);
     return new Promise<T>((resolve, reject) => {
       const id = this.nextId++;
       const pending: PendingCmd = {
@@ -249,14 +285,23 @@ export class BizhawkServer {
         this.inflight.delete(id);
         if (this.inflight.size === 0) this.awaitingResult = false;
         reject(new Error(
-          `BizHawk call "${method}" timed out (${this.timeoutMs}ms) — ` +
+          `BizHawk call "${method}" timed out (${timeoutMs}ms) — ` +
           `is the bridge.lua script still polling?`,
         ));
-      }, this.timeoutMs);
+      }, timeoutMs);
 
       // Wrap so the timer always clears
       const origResolve = pending.resolve, origReject = pending.reject;
-      pending.resolve = (r) => { clearTimeout(timer); origResolve(r); };
+      pending.resolve = (r) => {
+        clearTimeout(timer);
+        if (method === "get_info" && r && typeof r === "object") {
+          const sid = (r as { system_id?: unknown }).system_id;
+          if (typeof sid === "string" && sid.length > 0) {
+            this.systemId = sid;
+          }
+        }
+        origResolve(r);
+      };
       pending.reject  = (e) => { clearTimeout(timer); origReject(e); };
 
       this.queue.push(pending);

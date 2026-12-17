@@ -52,10 +52,13 @@ end
 local CAPS = {
     -- emu
     framecount   = emu and has(emu, "framecount"),
-    pause        = emu and has(emu, "pause"),
-    unpause      = emu and has(emu, "unpause"),
     frameadvance = emu and has(emu, "frameadvance"),
-    -- client
+    yield        = emu and has(emu, "yield"),
+    getsystemid  = emu and has(emu, "getsystemid"),
+    -- client (BizHawk 2.11 exposes pause/unpause/ispaused on client, not emu)
+    pause        = (client and has(client, "pause")) or (emu and has(emu, "pause")),
+    unpause      = (client and has(client, "unpause")) or (emu and has(emu, "unpause")),
+    ispaused     = client and has(client, "ispaused"),
     reboot_core  = client and has(client, "reboot_core"),
     screenshot   = client and has(client, "screenshot"),
     -- savestate
@@ -67,7 +70,9 @@ local CAPS = {
     -- memory
     memory_read_u8     = memory and has(memory, "read_u8"),
     memory_read_u16_le = memory and has(memory, "read_u16_le"),
+    memory_read_u16_be = memory and has(memory, "read_u16_be"),
     memory_read_u32_le = memory and has(memory, "read_u32_le"),
+    memory_read_u32_be = memory and has(memory, "read_u32_be"),
     memory_write_u8    = memory and has(memory, "write_u8"),
     memory_write_u16_le = memory and has(memory, "write_u16_le"),
     memory_write_u32_le = memory and has(memory, "write_u32_le"),
@@ -109,10 +114,14 @@ local function memory_domain_list()
 end
 
 local function cmd_get_info(p)
+    local paused = nil
+    if CAPS.ispaused then paused = client.ispaused() end
     return {
+        system_id     = CAPS.getsystemid and emu.getsystemid() or nil,
         rom_name      = CAPS.gameinfo_getromname and gameinfo.getromname() or nil,
         rom_hash      = CAPS.gameinfo_getromhash and gameinfo.getromhash() or nil,
         framecount    = CAPS.framecount and emu.framecount() or nil,
+        paused        = paused,
         memory_domains = memory_domain_list(),
         -- Which domain is read/written when a memory tool call omits `domain`.
         -- Useful because BizHawk's "current" domain can drift after savestate
@@ -121,6 +130,30 @@ local function cmd_get_info(p)
             and memory.getcurrentmemorydomain() or nil,
         capabilities  = CAPS,
     }
+end
+
+local function do_pause()
+    if client and has(client, "pause") then
+        client.pause()
+    elseif emu and has(emu, "pause") then
+        emu.pause()
+    else
+        error("pause not available (neither client.pause nor emu.pause)")
+    end
+end
+
+local function do_unpause()
+    if client and has(client, "unpause") then
+        client.unpause()
+    elseif emu and has(emu, "unpause") then
+        emu.unpause()
+    else
+        error("unpause not available (neither client.unpause nor emu.unpause)")
+    end
+end
+
+local function is_paused()
+    return CAPS.ispaused and client.ispaused() or false
 end
 
 -- Memory r/w. By default operates on the current "main memory" domain;
@@ -133,9 +166,16 @@ local function in_domain(domain, fn)
     end
     local prev = memory.getcurrentmemorydomain and memory.getcurrentmemorydomain() or nil
     local ok = memory.usememorydomain(domain)
-    if not ok then error("unknown memory domain: " .. tostring(domain)) end
-    local r = fn()
+    if not ok then
+        local domains = memory_domain_list()
+        if domains and #domains > 0 then
+            error("unknown memory domain: " .. tostring(domain) .. " (available: " .. table.concat(domains, ", ") .. ")")
+        end
+        error("unknown memory domain: " .. tostring(domain))
+    end
+    local call_ok, r = pcall(fn)
     if prev then memory.usememorydomain(prev) end
+    if not call_ok then error(r, 0) end
     return r
 end
 
@@ -147,6 +187,64 @@ local function read_at_width(address, width)
     elseif width == "u16" then return memory.read_u16_le(address)
     elseif width == "u32" then return memory.read_u32_le(address)
     else error("width must be 'u8', 'u16', or 'u32' (got " .. tostring(width) .. ")") end
+end
+
+local function field_width_reader(width)
+    if     width == "u8"    then return 1, CAPS.memory_read_u8 and memory.read_u8 or nil
+    elseif width == "u16le" then return 2, CAPS.memory_read_u16_le and memory.read_u16_le or nil
+    elseif width == "u16be" then return 2, CAPS.memory_read_u16_be and memory.read_u16_be or nil
+    elseif width == "u32le" then return 4, CAPS.memory_read_u32_le and memory.read_u32_le or nil
+    elseif width == "u32be" then return 4, CAPS.memory_read_u32_be and memory.read_u32_be or nil
+    else error("width must be one of u8, u16le, u16be, u32le, u32be (got " .. tostring(width) .. ")") end
+end
+
+local function cmd_read_fields(p)
+    local fields = assert(p.fields, "fields required (array of {domain, address, width})")
+    if type(fields) ~= "table" then error("fields must be an array") end
+
+    local values = {}
+    for i, f in ipairs(fields) do
+        if type(f) ~= "table" then error("fields[" .. i .. "] must be an object") end
+        local domain = assert(f.domain, "fields[" .. i .. "].domain required")
+        local addr   = assert(f.address, "fields[" .. i .. "].address required")
+        local width  = assert(f.width, "fields[" .. i .. "].width required")
+        if type(addr) ~= "number" or addr < 0 or math.floor(addr) ~= addr then
+            error("fields[" .. i .. "].address must be a non-negative integer")
+        end
+        local wsize, reader = field_width_reader(width)
+        if not reader then
+            error("memory reader for width " .. tostring(width) .. " is not available on this BizHawk build")
+        end
+        values[i] = in_domain(domain, function()
+            if CAPS.memory_get_memorydomainsize then
+                local size = memory.getmemorydomainsize(domain)
+                if addr + wsize > size then
+                    error(string.format(
+                        "address 0x%X (%d) with width %s (%d bytes) exceeds domain %s size (%d bytes)",
+                        addr, addr, width, wsize, domain, size
+                    ))
+                end
+            end
+            return reader(addr)
+        end)
+    end
+
+    local screenshot_error = nil
+    if p.screenshot_path ~= nil then
+        if not CAPS.screenshot then
+            screenshot_error = "client.screenshot not available"
+        else
+            local ok, err = pcall(client.screenshot, p.screenshot_path)
+            if not ok then
+                screenshot_error = tostring(err)
+            end
+        end
+    end
+
+    return {
+        values = values,
+        screenshot_error = screenshot_error,
+    }
 end
 
 local function cmd_read8(p)
@@ -427,32 +525,38 @@ local function cmd_play_input_sequence(p)
         table.insert(observations, obs)
     end
 
-    for i, frame in ipairs(frames) do
-        local buttons = (type(frame) == "table" and frame.buttons) or {}
-        local player  = (type(frame) == "table" and frame.player) or 1
-        joypad.set(buttons, player)
-        emu.frameadvance()
-        count = count + 1
+    local was_paused = is_paused()
+    if was_paused and CAPS.unpause then do_unpause() end
+    local loop_ok, loop_err = pcall(function()
+        for i, frame in ipairs(frames) do
+            local buttons = (type(frame) == "table" and frame.buttons) or {}
+            local player  = (type(frame) == "table" and frame.player) or 1
+            joypad.set(buttons, player)
+            emu.frameadvance()
+            count = count + 1
 
-        -- Check stop condition AFTER the frame advances
-        if stop_spec then
-            local cur = read_memory_widthed(stop_spec.domain, stop_spec.address, stop_spec.width)
-            if cur ~= stop_initial then
-                stopped = true
-                stop_reason = "memory_changed"
-                -- Always capture the stop frame as an observation (regardless of screenshot_every cadence)
-                if screenshot_every or observe_memory then
-                    capture_observation()
+            -- Check stop condition AFTER the frame advances
+            if stop_spec then
+                local cur = read_memory_widthed(stop_spec.domain, stop_spec.address, stop_spec.width)
+                if cur ~= stop_initial then
+                    stopped = true
+                    stop_reason = "memory_changed"
+                    -- Always capture the stop frame as an observation (regardless of screenshot_every cadence)
+                    if screenshot_every or observe_memory then
+                        capture_observation()
+                    end
+                    break
                 end
-                break
+            end
+
+            -- Periodic observation (only if we didn't already capture for stop)
+            if (screenshot_every or observe_memory) and (count % (screenshot_every or 0xFFFF) == 0 or count == total) then
+                capture_observation()
             end
         end
-
-        -- Periodic observation (only if we didn't already capture for stop)
-        if (screenshot_every or observe_memory) and (count % (screenshot_every or 0xFFFF) == 0 or count == total) then
-            capture_observation()
-        end
-    end
+    end)
+    if was_paused and CAPS.pause then do_pause() end
+    if not loop_ok then error(loop_err, 0) end
 
     return {
         played = count,
@@ -464,17 +568,21 @@ local function cmd_play_input_sequence(p)
 end
 
 local function cmd_pause(p)
-    if not CAPS.pause then error("emu.pause not available") end
-    emu.pause(); return true
+    do_pause(); return true
 end
 local function cmd_unpause(p)
-    if not CAPS.unpause then error("emu.unpause not available") end
-    emu.unpause(); return true
+    do_unpause(); return true
 end
 local function cmd_frame_advance(p)
     if not CAPS.frameadvance then error("emu.frameadvance not available") end
     local n = p.count or 1
-    for _ = 1, n do emu.frameadvance() end
+    local was_paused = is_paused()
+    if was_paused and CAPS.unpause then do_unpause() end
+    local loop_ok, loop_err = pcall(function()
+        for _ = 1, n do emu.frameadvance() end
+    end)
+    if was_paused and CAPS.pause then do_pause() end
+    if not loop_ok then error(loop_err, 0) end
     return CAPS.framecount and emu.framecount() or nil
 end
 local function cmd_reset(p)
@@ -507,6 +615,7 @@ end
 local HANDLERS = {
     ping                 = cmd_ping,
     get_info             = cmd_get_info,
+    read_fields          = cmd_read_fields,
     read8                = cmd_read8,
     read16               = cmd_read16,
     read32               = cmd_read32,
@@ -615,9 +724,15 @@ if comm.socketServerSetTimeout then
     console.log("[mcp-bizhawk] socket receive timeout set to 50ms")
 end
 
-console.log("[mcp-bizhawk] frame loop active — bridge is polling once per frame")
+-- Default to hold-while-idle so the ROM stays paused between agent commands.
+if CAPS.pause then
+    do_pause()
+    console.log("[mcp-bizhawk] hold-while-idle enabled (core paused; unpause in UI or call bizhawk_unpause to run)")
+end
 
--- Per-frame poll. Run forever.
+console.log("[mcp-bizhawk] poll loop active — bridge is polling once per tick")
+
+-- Per-tick poll. Run forever. Yields when paused so frames do not advance.
 local last_connection_state = comm.socketServerIsConnected and comm.socketServerIsConnected() or true
 local tick_count = 0
 while true do
@@ -633,5 +748,9 @@ while true do
     end
 
     tick()
-    emu.frameadvance()
+    if is_paused() and CAPS.yield then
+        emu.yield()
+    else
+        emu.frameadvance()
+    end
 end

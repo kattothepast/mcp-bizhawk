@@ -1,0 +1,17 @@
+{
+  "name": "template",
+  "description": "Schema sample only, not a game map. Confirms the pipe on a core that has a WRAM domain.",
+  "groups": {
+    "demo": {
+      "description": "Single-byte sanity check from WRAM offset 0.",
+      "fields": [
+        {
+          "name": "first_byte",
+          "domain": "WRAM",
+          "address": 0,
+          "width": "u8"
+        }
+      ]
+    }
+  }
+}

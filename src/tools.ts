@@ -1,3 +1,7 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -5,6 +9,18 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { BizhawkServer } from "./bizhawk.js";
+import { getLayoutsDir, loadLayouts, resolveLayoutGroup } from "./layouts.js";
+
+export const MAX_IMAGE_BYTES = 1_572_864;
+
+export interface ToolOptions {
+  layoutsDir?: string;
+}
+
+export interface BizhawkClient {
+  call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
+  getSystemId(): string | null;
+}
 
 const VALID_BUTTONS = [
   "A", "B", "X", "Y",                 // Face buttons
@@ -487,15 +503,44 @@ const TOOLS: Tool[] = [
   {
     name: "bizhawk_screenshot",
     description:
-      "PURPOSE: Save a PNG screenshot of the current emulator display to the given file path. " +
-      "USAGE: Use to capture visible game state for inspection, comparison across savestates, or sequence documentation. The image captures whatever the emulator is currently rendering — to capture a specific game state, pause / advance frames / load state first to get the frame you want, then call this. BizHawk's underlying client.screenshot requires an explicit path (no temp-file fallback). " +
-      "BEHAVIOR: DESTRUCTIVE TO TARGET FILE: overwrites the file at `path` if it exists, with no prompt or backup. Returns an error if the parent directory doesn't exist, the path isn't writable, or the loaded core doesn't expose client.screenshot — check `capabilities.screenshot` in bizhawk_get_info first. " +
-      "RETURNS: Single line 'Screenshot saved: PATH'.",
+      "PURPOSE: Capture a PNG screenshot of the current emulator display, save it to disk, and return it inline as an MCP image block. " +
+      "USAGE: Use to inspect visible game state. If `path` is omitted, saves to a temporary file under the OS temp directory. Images larger than 1572864 bytes are omitted inline and only the path and reason are returned. " +
+      "BEHAVIOR: Overwrites the file at `path` if it exists. Returns an error if the parent directory doesn't exist, the path isn't writable, or the core doesn't expose client.screenshot. " +
+      "RETURNS: Text with the saved path (plus an inline image block when the file is readable and within the size cap).",
     inputSchema: {
       type: "object",
-      required: ["path"],
       properties: {
-        path: { type: "string", description: "Absolute filesystem path to write the PNG to (e.g. C:/temp/snap.png on Windows, /tmp/snap.png on Linux/macOS). Parent directory must exist. File is overwritten without prompt if present." },
+        path: { type: "string", description: "Optional filesystem path to write the PNG to. Defaults to a unique file under the OS temp directory. Overwritten without prompt if present." },
+      },
+      additionalProperties: false,
+    },
+  },
+
+  // ── Layouts & structured observation ───────────────────────────────────
+
+  {
+    name: "bizhawk_list_layouts",
+    description:
+      "PURPOSE: List available memory layout files and their group names from the layouts directory (without returning raw addresses). " +
+      "USAGE: Call before bizhawk_observe to discover which game layouts and groups exist. Invalid JSON or schema files are reported in `errors` without preventing valid layouts from loading. " +
+      "BEHAVIOR: Pure local read of the layouts directory (BIZHAWK_LAYOUTS or package `layouts/`). Does not talk to BizHawk. " +
+      "RETURNS: JSON object `{ layouts: [{ name, system, groups }], errors: [{ file, message }] }`.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "bizhawk_observe",
+    description:
+      "PURPOSE: Read all fields in one named group of a memory layout in a single bridge round-trip, optionally attaching one native-resolution screenshot. " +
+      "USAGE: Prefer this over calling bizhawk_read8/16/32 repeatedly when a layout exists for the game. Addresses are resolved from the layout file on disk and are not echoed back in the response. " +
+      "BEHAVIOR: Pure read of emulator memory (plus a temporary PNG file when `screenshot: true`). Validates layout/group locally and checks `system` against `emu.getsystemid()` before reading. If the screenshot fails or exceeds 1572864 bytes, field values are still returned and the image is omitted with a reason. " +
+      "RETURNS: JSON text `{ fields: { [name]: number }, ... }` plus an optional MCP image block.",
+    inputSchema: {
+      type: "object",
+      required: ["layout", "group"],
+      properties: {
+        layout: { type: "string", description: "Layout name (as returned by bizhawk_list_layouts)." },
+        group: { type: "string", description: "Group name within the layout (as returned by bizhawk_list_layouts)." },
+        screenshot: { type: "boolean", default: false, description: "When true, capture a screenshot during the same bridge call and attach it inline as one image block." },
       },
       additionalProperties: false,
     },
@@ -537,8 +582,39 @@ const TOOLS: Tool[] = [
   },
 ];
 
-function ok(text: string) {
+type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: "image/png" };
+
+function ok(text: string): { content: ContentBlock[] } {
   return { content: [{ type: "text" as const, text }] };
+}
+function tempScreenshotPath(prefix = "bizhawk-screenshot"): string {
+  return path.join(os.tmpdir(), `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.png`);
+}
+export function readInlinePng(
+  filePath: string,
+): { image?: { type: "image"; data: string; mimeType: "image/png" }; error?: string } {
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size > MAX_IMAGE_BYTES) {
+      return {
+        error: `screenshot at ${filePath} is ${stat.size} bytes, exceeding the ${MAX_IMAGE_BYTES}-byte inline cap`,
+      };
+    }
+    const bytes = fs.readFileSync(filePath);
+    return {
+      image: {
+        type: "image",
+        data: bytes.toString("base64"),
+        mimeType: "image/png",
+      },
+    };
+  } catch (err) {
+    return {
+      error: `failed to read screenshot at ${filePath}: ${(err as Error).message}`,
+    };
+  }
 }
 function fmtHex(n: unknown): string {
   if (typeof n !== "number") return String(n);
@@ -548,14 +624,24 @@ function addrHex(n: number): string {
   return `0x${n.toString(16).toUpperCase().padStart(4, "0")}`;
 }
 
-export function registerTools(server: Server, bh: BizhawkServer): void {
+export function registerTools(server: Server, bh: BizhawkServer, opts: ToolOptions = {}): void {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const { name, arguments: args = {} } = req.params;
-    const p = args as Record<string, unknown>;
-    const a = () => p.address as number;
-    const dom = () => p.domain ? { domain: p.domain } : {};
+    return handleToolCall(name, args as Record<string, unknown>, bh, opts);
+  });
+}
+
+export async function handleToolCall(
+  name: string,
+  p: Record<string, unknown>,
+  bh: BizhawkClient,
+  opts: ToolOptions = {},
+): Promise<{ content: ContentBlock[] }> {
+  const a = () => p.address as number;
+  const dom = () => p.domain ? { domain: p.domain } : {};
+  const layoutsDir = opts.layoutsDir ?? getLayoutsDir();
 
     switch (name) {
       case "bizhawk_ping": {
@@ -565,18 +651,24 @@ export function registerTools(server: Server, bh: BizhawkServer): void {
 
       case "bizhawk_get_info": {
         const r = await bh.call<{
+          system_id?: string;
           rom_name?: string;
           rom_hash?: string;
           framecount?: number;
+          paused?: boolean;
           memory_domains?: string[];
           current_memory_domain?: string;
           capabilities?: Record<string, boolean>;
         }>("get_info");
         const lines = [
+          `System:     ${r.system_id ?? "(unavailable)"}`,
           `ROM:        ${r.rom_name ?? "(unavailable)"}`,
           `ROM hash:   ${r.rom_hash ?? "(unavailable)"}`,
           `Framecount: ${r.framecount ?? "(unavailable)"}`,
         ];
+        if (typeof r.paused === "boolean") {
+          lines.push(`Paused:     ${r.paused}`);
+        }
         if (r.memory_domains?.length) {
           lines.push("");
           lines.push(`Memory domains: ${r.memory_domains.join(", ")}`);
@@ -691,7 +783,7 @@ export function registerTools(server: Server, bh: BizhawkServer): void {
           }[];
         }>("play_input_sequence", params);
 
-        const obs = r.observations ?? [];
+        const obs = Array.isArray(r.observations) ? r.observations : [];
         const lines = [
           `Played ${r.played} frames. Final framecount: ${r.final_framecount ?? "(unavailable)"}.`,
         ];
@@ -712,10 +804,9 @@ export function registerTools(server: Server, bh: BizhawkServer): void {
         // Build the multi-content response: text summary + per-observation
         // inline image blocks. We read each PNG from disk (Lua wrote it),
         // base64-encode for MCP transport.
-        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
+        const content: ContentBlock[] = [
           { type: "text", text: lines.join("\n") },
         ];
-        const fs = await import("node:fs");
         for (const o of obs) {
           if (!o.path) continue;
           try {
@@ -744,8 +835,95 @@ export function registerTools(server: Server, bh: BizhawkServer): void {
       }
 
       case "bizhawk_screenshot": {
-        const path = await bh.call<string>("screenshot", { path: p.path });
-        return ok(`Screenshot saved: ${path}`);
+        const targetPath = typeof p.path === "string" && p.path.length > 0
+          ? p.path
+          : tempScreenshotPath();
+        const savedPath = await bh.call<string>("screenshot", { path: targetPath });
+        const { image, error } = readInlinePng(savedPath);
+        if (image) {
+          return {
+            content: [
+              { type: "text", text: `Screenshot saved: ${savedPath}` },
+              image,
+            ],
+          };
+        }
+        return ok(`Screenshot saved: ${savedPath}\nImage omitted: ${error}`);
+      }
+
+      case "bizhawk_list_layouts": {
+        const loaded = loadLayouts(layoutsDir);
+        const layouts = Array.from(loaded.layouts.values()).map((def) => ({
+          name: def.name,
+          system: def.system ?? null,
+          groups: Object.keys(def.groups),
+        }));
+        return ok(JSON.stringify({ layouts, errors: loaded.errors }));
+      }
+
+      case "bizhawk_observe": {
+        const layoutName = p.layout as string;
+        const groupName = p.group as string;
+        const wantScreenshot = Boolean(p.screenshot);
+
+        const loaded = loadLayouts(layoutsDir);
+        const { layout, group } = resolveLayoutGroup(loaded, layoutName, groupName);
+
+        if (layout.system !== undefined) {
+          let activeSystem = bh.getSystemId();
+          if (activeSystem === null) {
+            const info = await bh.call<{ system_id?: string }>("get_info");
+            activeSystem = info.system_id ?? null;
+          }
+          if (activeSystem && activeSystem !== layout.system) {
+            throw new Error(
+              `System mismatch for layout "${layout.name}": expected "${layout.system}", loaded core is "${activeSystem}". No memory was read.`,
+            );
+          }
+        }
+
+        const screenshotPath = wantScreenshot ? tempScreenshotPath("bizhawk-observe") : undefined;
+        const rpcParams: Record<string, unknown> = {
+          fields: group.fields.map((f) => ({
+            domain: f.domain,
+            address: f.address,
+            width: f.width,
+          })),
+        };
+        if (screenshotPath) {
+          rpcParams.screenshot_path = screenshotPath;
+        }
+
+        const res = await bh.call<{ values: number[]; screenshot_error?: string }>(
+          "read_fields",
+          rpcParams,
+        );
+        const fields: Record<string, number> = {};
+        for (let i = 0; i < group.fields.length; i++) {
+          fields[group.fields[i].name] = res.values[i];
+        }
+
+        const payload: Record<string, unknown> = { fields };
+        const content: ContentBlock[] = [];
+        let imageBlock: { type: "image"; data: string; mimeType: "image/png" } | undefined;
+
+        if (wantScreenshot && screenshotPath) {
+          payload.screenshot_path = screenshotPath;
+          if (res.screenshot_error) {
+            payload.screenshot_error = res.screenshot_error;
+          } else {
+            const { image, error } = readInlinePng(screenshotPath);
+            if (image) {
+              imageBlock = image;
+            } else {
+              payload.screenshot_error = error;
+            }
+          }
+        }
+
+        content.push({ type: "text", text: JSON.stringify(payload) });
+        if (imageBlock) content.push(imageBlock);
+        return { content };
       }
 
       case "bizhawk_save_state": {
@@ -760,5 +938,4 @@ export function registerTools(server: Server, bh: BizhawkServer): void {
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
-  });
 }
