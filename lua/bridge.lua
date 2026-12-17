@@ -32,6 +32,7 @@ local json = require("json")
 -- Pending result from last frame's command. Sent back at the start of the
 -- next frame's round-trip (instead of a bare "READY").
 local pending_result = nil
+local bp_paused_during_step = false
 
 -- ── Capability detection ────────────────────────────────────────────────────
 -- BizHawk's Lua API is largely stable but a few of the higher-level helpers
@@ -544,8 +545,19 @@ local function cmd_play_input_sequence(p)
             local buttons = (type(frame) == "table" and frame.buttons) or {}
             local player  = (type(frame) == "table" and frame.player) or 1
             joypad.set(buttons, player)
+            bp_paused_during_step = false
             emu.frameadvance()
             count = count + 1
+
+            -- Stop early if a pause_on_hit breakpoint paused emulation during this frame
+            if bp_paused_during_step then
+                stopped = true
+                stop_reason = "breakpoint"
+                if screenshot_every or observe_memory then
+                    capture_observation()
+                end
+                break
+            end
 
             -- Check stop condition AFTER the frame advances
             if stop_spec then
@@ -591,7 +603,11 @@ local function cmd_frame_advance(p)
     local was_paused = is_paused()
     if was_paused and CAPS.unpause then do_unpause() end
     local loop_ok, loop_err = pcall(function()
-        for _ = 1, n do emu.frameadvance() end
+        for _ = 1, n do
+            bp_paused_during_step = false
+            emu.frameadvance()
+            if bp_paused_during_step then break end
+        end
     end)
     if was_paused and CAPS.pause then do_pause() end
     if not loop_ok then error(loop_err, 0) end
@@ -788,6 +804,19 @@ local function clear_all_breakpoints()
     return removed
 end
 
+local function matches_bp_filter(val, target, mask, op)
+    if val == nil then return false end
+    local v = mask and (val & mask) or val
+    if     op == "eq" then return v == target
+    elseif op == "ne" then return v ~= target
+    elseif op == "lt" then return v <  target
+    elseif op == "le" then return v <= target
+    elseif op == "gt" then return v >  target
+    elseif op == "ge" then return v >= target
+    end
+    return false
+end
+
 local function cmd_add_breakpoint(p)
     local bp_type = assert(p.type, "type required ('exec', 'read', or 'write')")
     local address = assert(p.address, "address required")
@@ -795,6 +824,27 @@ local function cmd_add_breakpoint(p)
         error("address must be a non-negative integer")
     end
     local reg_fn = bus_register_fn(bp_type)
+
+    local has_filter = (p.value ~= nil)
+    local filter_value = p.value
+    local filter_mask = p.mask
+    local filter_op = p.op or "eq"
+    local filter_target = nil
+    if has_filter then
+        if type(filter_value) ~= "number" or math.floor(filter_value) ~= filter_value then
+            error("value must be an integer")
+        end
+        if filter_mask ~= nil and (type(filter_mask) ~= "number" or math.floor(filter_mask) ~= filter_mask) then
+            error("mask must be an integer")
+        end
+        if filter_op ~= "eq" and filter_op ~= "ne" and filter_op ~= "lt"
+           and filter_op ~= "le" and filter_op ~= "gt" and filter_op ~= "ge" then
+            error("op must be one of eq, ne, lt, le, gt, ge (got " .. tostring(filter_op) .. ")")
+        end
+        filter_target = filter_mask and (filter_value & filter_mask) or filter_value
+    elseif p.mask ~= nil or p.op ~= nil then
+        error("mask and op require 'value' to be set")
+    end
 
     local scope = p.scope
     if scope ~= nil then
@@ -826,11 +876,15 @@ local function cmd_add_breakpoint(p)
         capture_registers = capture_registers,
         capture_disasm = capture_disasm,
         once = once,
+        value = has_filter and filter_value or nil,
+        mask = has_filter and filter_mask or nil,
+        op = has_filter and filter_op or nil,
         enabled = true,
     }
 
     local cb = function(addr, val, flags)
         if not entry.enabled then return end
+        if has_filter and not matches_bp_filter(val, filter_target, filter_mask, filter_op) then return end
         local hit = {
             id    = entry.id,
             name  = entry.name,
@@ -867,6 +921,7 @@ local function cmd_add_breakpoint(p)
             end
         end
         if entry.pause_on_hit and CAPS.pause then
+            bp_paused_during_step = true
             pcall(do_pause)
         end
     end
@@ -895,6 +950,9 @@ local function cmd_add_breakpoint(p)
         capture_registers = entry.capture_registers,
         capture_disasm = entry.capture_disasm,
         once = entry.once,
+        value = entry.value,
+        mask = entry.mask,
+        op = entry.op,
     }
 end
 
@@ -929,6 +987,9 @@ local function cmd_list_breakpoints(p)
             capture_registers = bp.capture_registers,
             capture_disasm = bp.capture_disasm,
             once = bp.once,
+            value = bp.value,
+            mask = bp.mask,
+            op = bp.op,
         }
     end
     return { breakpoints = list, scopes = available_scopes() }
@@ -954,6 +1015,176 @@ local function cmd_get_breakpoint_hits(p)
         bp_dropped = 0
     end
     return { hits = out, dropped = dropped, remaining = #bp_hits }
+end
+
+-- ── Memory snapshots & diff ─────────────────────────────────────────────────
+
+local MAX_SNAPSHOTS = 16
+local mem_snapshots = {}
+local next_snap_id = 1
+
+local function read_region_bytes(domain, start, length)
+    local have_bulk = CAPS.memory_read_bytes_as_array or CAPS.memory_readbyterange
+    local cap_bytes = have_bulk and SEARCH_BULK_CAP or SEARCH_LOOP_CAP
+    if length > cap_bytes then
+        error(string.format(
+            "snapshot length %d exceeds cap of %d bytes (%s) — pass start+length to narrow",
+            length, cap_bytes, have_bulk and "bulk read" or "no bulk-read API on this build"
+        ))
+    end
+    return in_domain(domain, function()
+        if CAPS.memory_get_memorydomainsize then
+            local size = domain and memory.getmemorydomainsize(domain) or memory.getmemorydomainsize()
+            if start + length > size then
+                error(string.format(
+                    "range [0x%X, 0x%X) exceeds domain %s size (%d bytes)",
+                    start, start + length, tostring(domain or "current"), size
+                ))
+            end
+        end
+        local bytes = bulk_read_bytes(start, length)
+        if bytes then return bytes end
+        local out = {}
+        for i = 0, length - 1 do out[i + 1] = memory.read_u8(start + i) end
+        return out
+    end)
+end
+
+local function count_snapshots()
+    local n = 0
+    for _ in pairs(mem_snapshots) do n = n + 1 end
+    return n
+end
+
+local function cmd_snapshot_save(p)
+    local name = p.name
+    if not name or name == "" then
+        name = "snap-" .. tostring(next_snap_id)
+        next_snap_id = next_snap_id + 1
+    end
+    if not mem_snapshots[name] and count_snapshots() >= MAX_SNAPSHOTS then
+        error("maximum of " .. tostring(MAX_SNAPSHOTS) .. " snapshots reached — delete an existing snapshot first")
+    end
+
+    local domain = p.domain
+    if not domain and CAPS.memory_get_current_memorydomain then
+        domain = memory.getcurrentmemorydomain()
+    end
+    local start = p.start or 0
+    if type(start) ~= "number" or start < 0 or math.floor(start) ~= start then
+        error("start must be a non-negative integer")
+    end
+    local length = p.length
+    if length == nil then
+        if not CAPS.memory_get_memorydomainsize then
+            error("length required (memory.getmemorydomainsize unavailable)")
+        end
+        local size = in_domain(domain, function()
+            return domain and memory.getmemorydomainsize(domain) or memory.getmemorydomainsize()
+        end)
+        length = size - start
+    end
+    if type(length) ~= "number" or length < 1 or math.floor(length) ~= length then
+        error("length must be a positive integer")
+    end
+
+    local bytes = read_region_bytes(domain, start, length)
+    mem_snapshots[name] = {
+        name = name,
+        domain = domain,
+        start = start,
+        length = length,
+        bytes = bytes,
+    }
+    return { name = name, domain = domain, start = start, length = length }
+end
+
+local function cmd_snapshot_diff(p)
+    local name = assert(p.name, "name required")
+    local snap = mem_snapshots[name]
+    if not snap then
+        local names = sorted_keys(mem_snapshots)
+        local avail = #names > 0 and table.concat(names, ", ") or "(none)"
+        error("unknown snapshot: " .. tostring(name) .. " (available: " .. avail .. ")")
+    end
+
+    local start = p.start ~= nil and p.start or snap.start
+    if type(start) ~= "number" or math.floor(start) ~= start or start < snap.start or start >= snap.start + snap.length then
+        error(string.format("start must be within snapshot range [0x%X, 0x%X)", snap.start, snap.start + snap.length))
+    end
+    local length = p.length ~= nil and p.length or (snap.start + snap.length - start)
+    if type(length) ~= "number" or math.floor(length) ~= length or length < 1 or start + length > snap.start + snap.length then
+        error(string.format("diff range [0x%X, 0x%X) exceeds snapshot range [0x%X, 0x%X)", start, start + length, snap.start, snap.start + snap.length))
+    end
+
+    local mode = p.mode or "changed"
+    if mode ~= "changed" and mode ~= "increased" and mode ~= "decreased" and mode ~= "unchanged" then
+        error("mode must be 'changed', 'increased', 'decreased', or 'unchanged' (got " .. tostring(mode) .. ")")
+    end
+    local max_results = p.max_results or 100
+    if type(max_results) ~= "number" or max_results < 1 then max_results = 1 end
+    if max_results > 1000 then max_results = 1000 end
+    max_results = math.floor(max_results)
+
+    local cur_bytes = read_region_bytes(snap.domain, start, length)
+    local base_offset = start - snap.start
+    local changes = {}
+    local total_matches = 0
+    for i = 1, length do
+        local before = snap.bytes[base_offset + i]
+        local after  = cur_bytes[i]
+        local match = false
+        if     mode == "changed"   then match = (after ~= before)
+        elseif mode == "increased" then match = (after >  before)
+        elseif mode == "decreased" then match = (after <  before)
+        elseif mode == "unchanged" then match = (after == before)
+        end
+        if match then
+            total_matches = total_matches + 1
+            if #changes < max_results then
+                changes[#changes + 1] = {
+                    address = start + i - 1,
+                    before = before,
+                    after = after,
+                    delta = after - before,
+                }
+            end
+        end
+    end
+
+    return {
+        name = snap.name,
+        domain = snap.domain,
+        start = start,
+        length = length,
+        mode = mode,
+        total_matches = total_matches,
+        truncated = total_matches > #changes,
+        changes = changes,
+    }
+end
+
+local function cmd_snapshot_list(p)
+    local out = {}
+    for _, name in ipairs(sorted_keys(mem_snapshots)) do
+        local s = mem_snapshots[name]
+        out[#out + 1] = { name = s.name, domain = s.domain, start = s.start, length = s.length }
+    end
+    return { snapshots = out }
+end
+
+local function cmd_snapshot_delete(p)
+    if p.all == true then
+        local deleted = sorted_keys(mem_snapshots)
+        mem_snapshots = {}
+        return { deleted = deleted, remaining = 0 }
+    end
+    local name = assert(p.name, "name required (or set all = true)")
+    if not mem_snapshots[name] then
+        error("unknown snapshot: " .. tostring(name))
+    end
+    mem_snapshots[name] = nil
+    return { deleted = { name }, remaining = count_snapshots() }
 end
 
 -- ── Dispatch table ──────────────────────────────────────────────────────────
@@ -989,6 +1220,10 @@ local HANDLERS = {
     remove_breakpoint    = cmd_remove_breakpoint,
     list_breakpoints     = cmd_list_breakpoints,
     get_breakpoint_hits  = cmd_get_breakpoint_hits,
+    snapshot_save        = cmd_snapshot_save,
+    snapshot_diff        = cmd_snapshot_diff,
+    snapshot_list        = cmd_snapshot_list,
+    snapshot_delete      = cmd_snapshot_delete,
 }
 
 local function dispatch(cmd)
@@ -1077,10 +1312,11 @@ if comm.socketServerSetTimeout then
     console.log("[mcp-bizhawk] socket receive timeout set to 50ms")
 end
 
--- Clean up any registered breakpoints when the script exits/reloads.
+-- Clean up any registered breakpoints and snapshots when the script exits/reloads.
 if CAPS.onexit then
     event.onexit(function()
         clear_all_breakpoints()
+        mem_snapshots = {}
     end)
 end
 

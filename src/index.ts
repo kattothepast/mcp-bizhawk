@@ -2,12 +2,22 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BizhawkServer } from "./bizhawk.js";
+import { defaultSymbols } from "./symbols.js";
 import { registerTools } from "./tools.js";
 
 const HOST = process.env.BIZHAWK_HOST ?? "127.0.0.1";
 const PORT = parseInt(process.env.BIZHAWK_PORT ?? "8766", 10);
+const SYMBOLS_PATH = process.env.BIZHAWK_SYMBOLS;
 
 async function main() {
+  if (SYMBOLS_PATH) {
+    try {
+      const res = defaultSymbols.loadFile(SYMBOLS_PATH);
+      process.stderr.write(`[mcp-bizhawk] loaded ${res.count} symbols from ${res.path}\n`);
+    } catch (err) {
+      process.stderr.write(`[mcp-bizhawk] warning: failed to load BIZHAWK_SYMBOLS (${SYMBOLS_PATH}): ${(err as Error).message}\n`);
+    }
+  }
   const bh = new BizhawkServer({ host: HOST, port: PORT });
 
   // Start the TCP listener immediately. Tool calls will queue up until BizHawk
