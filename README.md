@@ -167,7 +167,7 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | Tool | Description |
 |------|-------------|
 | `bizhawk_list_layouts` | List loaded layout names, `system`, and group names (plus any parse `errors`) |
-| `bizhawk_observe` | Read one layout group in a single round-trip (optional `screenshot: true`); supports optional `signed`, `hex`, `enum`, and `bitfield` field formatting |
+| `bizhawk_observe` | Read one layout group in a single round-trip (optional `screenshot: true`, `raw: true` to bypass formatting); supports optional `signed`, `hex`, `enum`, and `bitfield` field formatting |
 | `bizhawk_write_layout` | Write one or more named fields in a layout group in a single round-trip |
 | `bizhawk_get_registers` | Read CPU registers/flags (optional `names` filter) plus executed cycle count |
 | `bizhawk_set_register` | Write an integer value to a named CPU register or flag |
@@ -180,7 +180,8 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_mem_state` | Fast in-memory savestates (`save` / `load` / `list` / `delete`, up to 16 named states, cleared on ROM load or script exit) |
 | `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
 | `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
-| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process with automatic full-config generation for `PreferredCores` overrides (`cores`), optional `movie` (`--movie=`), and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`) |
+| `bizhawk_close_rom` | Close the currently loaded ROM (`client.closerom()`) and clear active breakpoints, snapshots, in-memory savestates, and cached system ID |
+| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process with automatic full-config generation for `PreferredCores` overrides (`cores`), optional `movie` (`--movie=`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`) |
 | `bizhawk_movie` | Inspect or control `.bk2` movies (`status`, `play`, `stop`, `save`, `set_readonly`, `get_input`) |
 | `bizhawk_speed` | Query (`isturbo`, `approx_framerate`) or set emulation speed (`percent` 1–6400 via `client.speedmode`) and `frameskip` (0–60 via `client.frameskip`) |
 | `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when symbols are loaded |
@@ -283,7 +284,7 @@ npm run test:live  # gated live smoke test against EmuHawk (skips when BIZHAWK_T
 npm run dev        # tsc --watch — autobuilds on src/ changes
 ```
 
-`npm run test:live` runs `scripts/live-smoke.mjs`, generating a temporary BizHawk config, launching EmuHawk with `lua/bridge.lua`, and exercising `bizhawk_get_info`, `bizhawk_mem_state`, `bizhawk_layers`, `bizhawk_scan_pattern`, `bizhawk_wait_for` (including timeout), `bizhawk_speed`, `bizhawk_movie`, and (optionally) `bizhawk_load_rom`. When `BIZHAWK_TEST_NES_ROM` is set, it also verifies `NesHawk` `debug_supported: true` and NES `bizhawk_layers` (`background`/`sprites`). It skips cleanly with exit code `0` when `BIZHAWK_TEST_ROM` is unset or `BIZHAWK_EXE` is missing.
+`npm run test:live` runs `scripts/live-smoke.mjs`, launching EmuHawk via `bizhawk_launch` (`wait_ready: true`) with `lua/bridge.lua` and exercising `bizhawk_get_info`, `bizhawk_observe` (formatted vs `raw: true`), `bizhawk_mem_state`, `bizhawk_layers`, `bizhawk_scan_pattern`, `bizhawk_wait_for` (immediate, timeout + `hold_buttons`, `changed`, and `breakpoint` early exit), `bizhawk_speed`, `bizhawk_movie` (plus optional `.bk2` playback), and `bizhawk_close_rom` + `bizhawk_load_rom` from the no-ROM state. When `BIZHAWK_TEST_NES_ROM` is set, it also verifies `NesHawk` `debug_supported: true` and NES `bizhawk_layers` (`background`/`sprites`). It skips cleanly with exit code `0` when `BIZHAWK_TEST_ROM` is unset or `BIZHAWK_EXE` is missing.
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
@@ -291,6 +292,7 @@ npm run dev        # tsc --watch — autobuilds on src/ changes
 | `BIZHAWK_EXE` | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Path to `EmuHawk.exe` |
 | `BIZHAWK_TEST_ROM_2` | *(unset)* | Optional second ROM path to exercise `bizhawk_load_rom` |
 | `BIZHAWK_TEST_NES_ROM` | *(unset)* | Optional NES ROM path to verify `NesHawk` `debug_supported: true` and NES `bizhawk_layers` (`background`/`sprites`) |
+| `BIZHAWK_TEST_MOVIE` | *(unset)* | Optional `.bk2` movie path to verify `bizhawk_movie` `play`/`get_input`/`set_readonly`/`stop` |
 | `BIZHAWK_SNES_CORE` | `BSNES` | SNES preferred core written to the temporary config |
 
 ```powershell

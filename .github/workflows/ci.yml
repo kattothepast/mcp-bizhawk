@@ -32,6 +32,9 @@ jobs:
       - name: Type-check & build
         run: npm run build
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Verify shebang and bin
         shell: bash
         run: |
@@ -39,6 +42,7 @@ jobs:
           test -f dist/index.js
           test -f dist/bizhawk.js
           test -f dist/tools.js
+          test -f dist/launcher.js
           echo "build artifacts OK"
 
   ci-ok:
