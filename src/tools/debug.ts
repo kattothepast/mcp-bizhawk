@@ -1,4 +1,4 @@
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool } from "@modelcontextprotocol/server";
 import { SYMBOL_FORMATS, type SymbolFormat } from "../symbols.js";
 import { ok, type ToolContext, type ToolResult } from "./shared.js";
 

@@ -1,4 +1,4 @@
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool } from "@modelcontextprotocol/server";
 import { buildWaitForParams, WAIT_OPS, WAIT_WIDTHS } from "../wait-for.js";
 import {
   ok,

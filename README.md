@@ -140,16 +140,65 @@ Restart Claude Desktop (or your MCP client) after editing.
 
 The server speaks standard MCP over stdio. Run `node dist/index.js` (or `mcp-bizhawk` if installed globally) and connect any MCP client to its stdio.
 
+### Persistent HTTP mode
+
+By default, `mcp-bizhawk` runs over stdio and exits when `stdin` closes. HTTP mode keeps `mcp-bizhawk` and `EmuHawk.exe` (along with loaded symbol tables and the TCP bridge) alive across short-lived Python scripts or sequential/concurrent agent calls.
+
+Start the server (defaults to `http://127.0.0.1:8767/mcp`; override with `--http-port` / `--http-host` or `BIZHAWK_HTTP_PORT` / `BIZHAWK_HTTP_HOST`):
+
+```bash
+npm run start:http          # equivalent to: node dist/index.js --http
+```
+
+Endpoints:
+- `POST /mcp` — stateless Streamable HTTP endpoint (JSON responses)
+- `GET /health` — returns `{ ok, connected, bridge_ready, launcher }`
+- `GET /mcp` and `DELETE /mcp` — return `405`
+
+Example calling `bizhawk_launch` with `reuse: true` from Python (note both `Content-Type` and `Accept` headers are required for Streamable HTTP):
+
+```python
+import json, urllib.request
+
+req = urllib.request.Request(
+    "http://127.0.0.1:8767/mcp",
+    data=json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "bizhawk_launch",
+            "arguments": {
+                "action": "start",
+                "rom": r"C:\path\to\rom.sfc",
+                "reuse": True,
+                "wait_ready": True,
+            },
+        },
+    }).encode(),
+    headers={
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    },
+)
+with urllib.request.urlopen(req) as resp:
+    print(resp.read().decode())
+```
+
+In HTTP mode, the server does **not** exit when `stdin` closes, so it can run safely in the background. Stop EmuHawk with `bizhawk_launch` (`action: "stop"`), or shut down the whole server with `Ctrl+C` (`SIGINT`/`SIGTERM` cleanly closes HTTP, stops `EmuHawk.exe`, and closes the BizHawk TCP listener).
+
 ## Configuration
 
-| Env var           | Default     | Purpose                                                           |
-|-------------------|-------------|-------------------------------------------------------------------|
-| `BIZHAWK_HOST`    | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
-| `BIZHAWK_PORT`    | `8766`      | TCP port to listen on for BizHawk                                 |
-| `BIZHAWK_LAYOUTS` | `./layouts` | Directory containing `*.json` memory layout files                 |
-| `BIZHAWK_SYMBOLS` | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
-| `BIZHAWK_EXE`     | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
-| `BIZHAWK_VISIBLE` | *(unset)*   | Set to `1` or `true` to show the `EmuHawk.exe` window on `bizhawk_launch` (hidden by default; explicit `visible` argument overrides) |
+| Env var             | Default     | Purpose                                                           |
+|---------------------|-------------|-------------------------------------------------------------------|
+| `BIZHAWK_HOST`      | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
+| `BIZHAWK_PORT`      | `8766`      | TCP port to listen on for BizHawk                                 |
+| `BIZHAWK_HTTP_PORT` | *(unset)*   | Enable persistent stateless Streamable HTTP MCP mode on this port (`0..65535`); default is stdio when unset (use `--http` for port `8767`, or `--http-port <port>`) |
+| `BIZHAWK_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP MCP mode (override via `--http-host <host>`; loopback-only by default) |
+| `BIZHAWK_LAYOUTS`   | `./layouts` | Directory containing `*.json` memory layout files                 |
+| `BIZHAWK_SYMBOLS`   | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
+| `BIZHAWK_EXE`       | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
+| `BIZHAWK_VISIBLE`   | *(unset)*   | Set to `1` or `true` to show the `EmuHawk.exe` window on `bizhawk_launch` (hidden by default; explicit `visible` argument overrides) |
 
 ## Fork additions (vs. upstream `dmang-dev/mcp-bizhawk` 0.2.0)
 
@@ -182,7 +231,7 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
 | `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
 | `bizhawk_close_rom` | Close the currently loaded ROM (`client.closerom()`) and clear active breakpoints, snapshots, in-memory savestates, and cached system ID |
-| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process (main window hidden at startup by default; pass `visible: true` or set `BIZHAWK_VISIBLE=1` to show it). Supports automatic full-config generation for `PreferredCores` overrides (`cores`) and `mute`, optional `movie` (`--movie=`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`). Note: hiding is startup-only (a brief ~5s pass on `MainWindowHandle`); owned error/firmware dialogs hide with the main window (use `visible: true` to inspect them), and if EmuHawk re-shows its main window later it stays visible. |
+| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process (main window hidden at startup by default; pass `visible: true` or set `BIZHAWK_VISIBLE=1` to show it). Supports automatic full-config generation for `PreferredCores` overrides (`cores`) and `mute`, optional `movie` (`--movie=`), optional `reuse: true` (for `action: "start"`, reuses an already-running instance with the same ROM instead of failing; returns `reused: true`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`). Note: hiding is startup-only (a brief ~5s pass on `MainWindowHandle`); owned error/firmware dialogs hide with the main window (use `visible: true` to inspect them), and if EmuHawk re-shows its main window later it stays visible. |
 | `bizhawk_movie` | Inspect or control `.bk2` movies (`status`, `play`, `stop`, `save`, `set_readonly`, `get_input`) |
 | `bizhawk_speed` | Query (`isturbo`, `approx_framerate`) or set emulation speed (`percent` 1–6400 via `client.speedmode`) and `frameskip` (0–60 via `client.frameskip`) |
 | `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when symbols are loaded |

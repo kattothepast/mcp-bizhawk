@@ -1,11 +1,21 @@
 import fs from "node:fs";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import path from "node:path";
+import type { Tool } from "@modelcontextprotocol/server";
+import type { LauncherStatus } from "../launcher.js";
 import {
   DEFAULT_LUA_PATH,
   ok,
   type ToolContext,
   type ToolResult,
 } from "./shared.js";
+
+function sameRomPath(a: string, b: string): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  return process.platform === "win32"
+    ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
+    : resolvedA === resolvedB;
+}
 
 export const LIFECYCLE_TOOLS: Tool[] = [
   {
@@ -67,7 +77,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "bizhawk_launch",
     description:
-      "Start, stop, restart, or check status of a managed EmuHawk (BizHawk) subprocess pointed at this MCP server's TCP listener and lua/bridge.lua. Hides the main EmuHawk window at startup by default (pass visible: true or set BIZHAWK_VISIBLE=1 to show it). Supports optional per-system core overrides (generates a full temporary BizHawk config so EmuHawk does not hang on partial JSON), an optional .bk2 movie via --movie=, and an executable override.",
+      "Start, stop, restart, or check status of a managed EmuHawk (BizHawk) subprocess pointed at this MCP server's TCP listener and lua/bridge.lua. Hides the main EmuHawk window at startup by default (pass visible: true or set BIZHAWK_VISIBLE=1 to show it). For action 'start', pass reuse: true to return an already-running instance for the same ROM without restarting. Supports optional per-system core overrides (generates a full temporary BizHawk config so EmuHawk does not hang on partial JSON), an optional .bk2 movie via --movie=, and an executable override.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -83,6 +93,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
         exe: { type: "string", description: "Optional override path to EmuHawk.exe." },
         mute: { type: "boolean", description: "Disable emulator sound output in the generated config (defaults to BIZHAWK_MUTE env var when omitted)." },
         visible: { type: "boolean", description: "Show the EmuHawk main window instead of hiding it at startup (defaults to BIZHAWK_VISIBLE env var when omitted; hidden by default)." },
+        reuse: { type: "boolean", default: false, description: "For 'start'. When true and a managed EmuHawk instance is already running with the same ROM path, reuse it and return { ...status, reused: true } instead of launching a new process. Errors if a different ROM is running." },
         wait_ready: { type: "boolean", default: false, description: "For 'start'/'restart'. Poll the bridge with ping until ready before returning." },
         timeout_ms: { type: "integer", minimum: 1000, maximum: 120000, default: 20000, description: "For 'wait_ready'. Max milliseconds to wait for bridge readiness (default 20000)." },
       },
@@ -254,7 +265,23 @@ export async function handleLifecycleTool(
           ...(typeof p.mute === "boolean" ? { mute: p.mute } : {}),
           ...(typeof p.visible === "boolean" ? { visible: p.visible } : {}),
         };
-        const status = p.action === "start" ? launcher.start(launchOpts) : launcher.restart(launchOpts);
+        let status: LauncherStatus & { reused?: boolean };
+        if (p.action === "start" && p.reuse === true) {
+          const current = launcher.status();
+          if (current.running) {
+            if (current.rom && sameRomPath(current.rom, p.rom)) {
+              status = { ...current, reused: true };
+            } else {
+              throw new Error(
+                `Managed EmuHawk is already running with a different ROM (${current.rom ?? "unknown"}). Use bizhawk_load_rom to switch in place, or bizhawk_launch with action: "restart".`,
+              );
+            }
+          } else {
+            status = launcher.start(launchOpts);
+          }
+        } else {
+          status = p.action === "start" ? launcher.start(launchOpts) : launcher.restart(launchOpts);
+        }
         if (p.wait_ready === true) {
           const timeoutMs = typeof p.timeout_ms === "number" ? p.timeout_ms : 20000;
           const deadline = Date.now() + timeoutMs;
@@ -265,7 +292,9 @@ export async function handleLifecycleTool(
             } catch {
               const remaining = deadline - Date.now();
               if (remaining <= 0) {
-                launcher.stop();
+                if (!status.reused) {
+                  launcher.stop();
+                }
                 throw new Error(`BizHawk did not become ready within ${timeoutMs}ms`);
               }
               await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));

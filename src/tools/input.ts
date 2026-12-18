@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool } from "@modelcontextprotocol/server";
 import {
   ok,
   VALID_BUTTONS,

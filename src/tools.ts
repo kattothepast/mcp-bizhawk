@@ -1,10 +1,4 @@
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
-import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import type { BizhawkServer } from "./bizhawk.js";
+import type { Server, Tool } from "@modelcontextprotocol/server";
 import { getLayoutsDir } from "./layouts.js";
 import { defaultSymbols } from "./symbols.js";
 import { CORE_TOOLS, handleCoreTool } from "./tools/core.js";
@@ -43,10 +37,10 @@ const HANDLERS = [
   handleLifecycleTool,
 ];
 
-export function registerTools(server: Server, bh: BizhawkServer, opts: ToolOptions = {}): void {
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+export function registerTools(server: Server, bh: BizhawkClient, opts: ToolOptions = {}): void {
+  server.setRequestHandler("tools/list", async () => ({ tools: TOOLS }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler("tools/call", async (req) => {
     const { name, arguments: args = {} } = req.params;
     return handleToolCall(name, args as Record<string, unknown>, bh, opts);
   });
