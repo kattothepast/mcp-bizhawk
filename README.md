@@ -149,6 +149,7 @@ The server speaks standard MCP over stdio. Run `node dist/index.js` (or `mcp-biz
 | `BIZHAWK_LAYOUTS` | `./layouts` | Directory containing `*.json` memory layout files                 |
 | `BIZHAWK_SYMBOLS` | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
 | `BIZHAWK_EXE`     | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
+| `BIZHAWK_VISIBLE` | *(unset)*   | Set to `1` or `true` to show the `EmuHawk.exe` window on `bizhawk_launch` (hidden by default; explicit `visible` argument overrides) |
 
 ## Fork additions (vs. upstream `dmang-dev/mcp-bizhawk` 0.2.0)
 
@@ -181,7 +182,7 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
 | `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
 | `bizhawk_close_rom` | Close the currently loaded ROM (`client.closerom()`) and clear active breakpoints, snapshots, in-memory savestates, and cached system ID |
-| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process with automatic full-config generation for `PreferredCores` overrides (`cores`), optional `movie` (`--movie=`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`) |
+| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process (main window hidden at startup by default; pass `visible: true` or set `BIZHAWK_VISIBLE=1` to show it). Supports automatic full-config generation for `PreferredCores` overrides (`cores`) and `mute`, optional `movie` (`--movie=`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`). Note: hiding is startup-only (a brief ~5s pass on `MainWindowHandle`); owned error/firmware dialogs hide with the main window (use `visible: true` to inspect them), and if EmuHawk re-shows its main window later it stays visible. |
 | `bizhawk_movie` | Inspect or control `.bk2` movies (`status`, `play`, `stop`, `save`, `set_readonly`, `get_input`) |
 | `bizhawk_speed` | Query (`isturbo`, `approx_framerate`) or set emulation speed (`percent` 1–6400 via `client.speedmode`) and `frameskip` (0–60 via `client.frameskip`) |
 | `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when symbols are loaded |

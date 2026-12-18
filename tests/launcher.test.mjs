@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { BizhawkLauncher, DEFAULT_EMUHAWK_EXE } from "../dist/launcher.js";
+import { BizhawkLauncher, DEFAULT_EMUHAWK_EXE, buildConfigGenScript } from "../dist/launcher.js";
 
 function createMockChild(pid = 1234) {
   let exitListener = null;
@@ -50,12 +50,17 @@ function makeBaseOpts(overrides = {}) {
   };
 }
 
-function createHarness({ existingPaths = [VALID_EXE, VALID_ROM, VALID_LUA, VALID_MOVIE], pids = [1001, 2002] } = {}) {
+function createHarness({
+  existingPaths = [VALID_EXE, VALID_ROM, VALID_LUA, VALID_MOVIE],
+  pids = [1001, 2002],
+  hideWindow,
+} = {}) {
   const existing = new Set(existingPaths);
   const spawnCalls = [];
   const generateCalls = [];
   const removedFiles = [];
   const children = [];
+  const hideCalls = [];
   let pidIdx = 0;
 
   const launcher = new BizhawkLauncher({
@@ -66,15 +71,26 @@ function createHarness({ existingPaths = [VALID_EXE, VALID_ROM, VALID_LUA, VALID
     rmSync: (p) => {
       removedFiles.push(String(p));
     },
-    spawn: (cmd, args) => {
-      spawnCalls.push({ cmd, args });
+    spawn: (cmd, args, opts) => {
+      spawnCalls.push({ cmd, args, opts });
       const child = createMockChild(pids[pidIdx++] ?? 9999);
       children.push(child);
       return child;
     },
+    hideWindow:
+      hideWindow ??
+      ((pid) => {
+        const entry = { pid, stopCalls: 0 };
+        hideCalls.push(entry);
+        return {
+          stop() {
+            entry.stopCalls += 1;
+          },
+        };
+      }),
   });
 
-  return { launcher, spawnCalls, generateCalls, removedFiles, children };
+  return { launcher, spawnCalls, generateCalls, removedFiles, children, hideCalls };
 }
 
 describe("BizhawkLauncher", () => {
@@ -126,6 +142,7 @@ describe("BizhawkLauncher", () => {
       rom: VALID_ROM,
       exe: VALID_EXE,
       cores: null,
+      hidden: true,
     });
   });
 
@@ -162,6 +179,7 @@ describe("BizhawkLauncher", () => {
       rom: VALID_ROM,
       exe: VALID_EXE,
       cores: { SNES: "BSNES", NES: "NesHawk" },
+      hidden: true,
     });
   });
 
@@ -183,6 +201,7 @@ describe("BizhawkLauncher", () => {
       rom: null,
       exe: null,
       cores: null,
+      hidden: false,
     });
 
     launcher.start(makeBaseOpts({ cores: { SNES: "BSNES" } }));
@@ -196,6 +215,7 @@ describe("BizhawkLauncher", () => {
       rom: null,
       exe: null,
       cores: null,
+      hidden: false,
     });
     assert.deepEqual(removedFiles, [generateCalls[0].baseCfgPath, generateCalls[0].finalCfgPath]);
   });
@@ -229,11 +249,121 @@ describe("BizhawkLauncher", () => {
       rom: VALID_ROM,
       exe: VALID_EXE,
       cores: null,
+      hidden: true,
     });
 
     // Late exit from the first child must not reset the restarted child.
     children[0].emitExit(0);
     assert.equal(launcher.status().running, true);
     assert.equal(launcher.status().pid, 2002);
+  });
+
+  it("generates temp config with mute: true when requested or BIZHAWK_MUTE=1", () => {
+    const { launcher, spawnCalls, generateCalls } = createHarness();
+    launcher.start(makeBaseOpts({ mute: true }));
+    assert.equal(generateCalls.length, 1);
+    assert.equal(generateCalls[0].mute, true);
+    assert.equal(generateCalls[0].cores, undefined);
+    assert.equal(spawnCalls[0].args[0], `--config=${generateCalls[0].finalCfgPath}`);
+    launcher.stop();
+
+    const prev = process.env.BIZHAWK_MUTE;
+    process.env.BIZHAWK_MUTE = "1";
+    try {
+      const h2 = createHarness();
+      h2.launcher.start(makeBaseOpts());
+      assert.equal(h2.generateCalls.length, 1);
+      assert.equal(h2.generateCalls[0].mute, true);
+
+      // Explicit mute: false overrides BIZHAWK_MUTE=1.
+      const h3 = createHarness();
+      h3.launcher.start(makeBaseOpts({ mute: false }));
+      assert.equal(h3.generateCalls.length, 0);
+    } finally {
+      if (prev === undefined) delete process.env.BIZHAWK_MUTE;
+      else process.env.BIZHAWK_MUTE = prev;
+    }
+  });
+
+  it("hides window by default and passes windowsHide: true", () => {
+    const prev = process.env.BIZHAWK_VISIBLE;
+    delete process.env.BIZHAWK_VISIBLE;
+    try {
+      const { launcher, spawnCalls, hideCalls } = createHarness({ pids: [4242] });
+      const status = launcher.start(makeBaseOpts());
+      assert.equal(status.hidden, true);
+      assert.equal(status.warning, undefined);
+      assert.deepEqual(spawnCalls[0].opts, { windowsHide: true });
+      assert.equal(hideCalls.length, 1);
+      assert.equal(hideCalls[0].pid, 4242);
+      assert.equal(hideCalls[0].stopCalls, 0);
+    } finally {
+      if (prev !== undefined) process.env.BIZHAWK_VISIBLE = prev;
+    }
+  });
+
+  it("skips hider and reports hidden: false for visible: true or BIZHAWK_VISIBLE=1", () => {
+    const prev = process.env.BIZHAWK_VISIBLE;
+    delete process.env.BIZHAWK_VISIBLE;
+    try {
+      const h1 = createHarness();
+      const s1 = h1.launcher.start(makeBaseOpts({ visible: true }));
+      assert.equal(s1.hidden, false);
+      assert.deepEqual(h1.spawnCalls[0].opts, { windowsHide: false });
+      assert.equal(h1.hideCalls.length, 0);
+
+      process.env.BIZHAWK_VISIBLE = "1";
+      const h2 = createHarness();
+      const s2 = h2.launcher.start(makeBaseOpts());
+      assert.equal(s2.hidden, false);
+      assert.deepEqual(h2.spawnCalls[0].opts, { windowsHide: false });
+      assert.equal(h2.hideCalls.length, 0);
+
+      // Explicit visible: false overrides BIZHAWK_VISIBLE=1.
+      const h3 = createHarness();
+      const s3 = h3.launcher.start(makeBaseOpts({ visible: false }));
+      assert.equal(s3.hidden, true);
+      assert.equal(h3.hideCalls.length, 1);
+    } finally {
+      if (prev === undefined) delete process.env.BIZHAWK_VISIBLE;
+      else process.env.BIZHAWK_VISIBLE = prev;
+    }
+  });
+
+  it("stops the hider helper on stop() and on child exit", () => {
+    const h1 = createHarness();
+    h1.launcher.start(makeBaseOpts());
+    assert.equal(h1.hideCalls[0].stopCalls, 0);
+    h1.launcher.stop();
+    assert.equal(h1.hideCalls[0].stopCalls, 1);
+
+    const h2 = createHarness();
+    h2.launcher.start(makeBaseOpts());
+    h2.children[0].emitExit(0);
+    assert.equal(h2.hideCalls[0].stopCalls, 1);
+  });
+
+  it("proceeds with a warning if the window hider fails to start", () => {
+    const { launcher } = createHarness({
+      hideWindow: () => {
+        throw new Error("powershell unavailable");
+      },
+    });
+    const status = launcher.start(makeBaseOpts());
+    assert.equal(status.running, true);
+    assert.equal(status.hidden, true);
+    assert.match(status.warning ?? "", /powershell unavailable/);
+  });
+
+  it("buildConfigGenScript launches hidden and closes via WM_CLOSE without requiring CloseMainWindow", () => {
+    const script = buildConfigGenScript(VALID_EXE, "C:\\tmp\\base.ini");
+    assert.match(script, /-WindowStyle Hidden/);
+    assert.doesNotMatch(script, /MainWindowHandle\s+-eq\s+0/);
+    assert.doesNotMatch(script, /CloseMainWindow/);
+    assert.match(script, /PostMessage/);
+    assert.match(script, /0x0010/);
+    assert.match(script, /ConvertFrom-Json/);
+    assert.match(script, /ShowWindow/);
+    assert.match(script, /\.Kill\(\)/);
   });
 });

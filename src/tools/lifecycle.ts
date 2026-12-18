@@ -67,7 +67,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "bizhawk_launch",
     description:
-      "Start, stop, restart, or check status of a managed EmuHawk (BizHawk) subprocess pointed at this MCP server's TCP listener and lua/bridge.lua. Supports optional per-system core overrides (generates a full temporary BizHawk config so EmuHawk does not hang on partial JSON), an optional .bk2 movie via --movie=, and an executable override.",
+      "Start, stop, restart, or check status of a managed EmuHawk (BizHawk) subprocess pointed at this MCP server's TCP listener and lua/bridge.lua. Hides the main EmuHawk window at startup by default (pass visible: true or set BIZHAWK_VISIBLE=1 to show it). Supports optional per-system core overrides (generates a full temporary BizHawk config so EmuHawk does not hang on partial JSON), an optional .bk2 movie via --movie=, and an executable override.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -81,6 +81,8 @@ export const LIFECYCLE_TOOLS: Tool[] = [
         },
         movie: { type: "string", description: "Optional path to a .bk2 movie file passed via --movie=." },
         exe: { type: "string", description: "Optional override path to EmuHawk.exe." },
+        mute: { type: "boolean", description: "Disable emulator sound output in the generated config (defaults to BIZHAWK_MUTE env var when omitted)." },
+        visible: { type: "boolean", description: "Show the EmuHawk main window instead of hiding it at startup (defaults to BIZHAWK_VISIBLE env var when omitted; hidden by default)." },
         wait_ready: { type: "boolean", default: false, description: "For 'start'/'restart'. Poll the bridge with ping until ready before returning." },
         timeout_ms: { type: "integer", minimum: 1000, maximum: 120000, default: 20000, description: "For 'wait_ready'. Max milliseconds to wait for bridge readiness (default 20000)." },
       },
@@ -249,6 +251,8 @@ export async function handleLifecycleTool(
           ...(p.cores !== undefined ? { cores: p.cores as Record<string, string> } : {}),
           ...(typeof p.movie === "string" && p.movie.length > 0 ? { movie: p.movie } : {}),
           ...(typeof p.exe === "string" && p.exe.length > 0 ? { exe: p.exe } : {}),
+          ...(typeof p.mute === "boolean" ? { mute: p.mute } : {}),
+          ...(typeof p.visible === "boolean" ? { visible: p.visible } : {}),
         };
         const status = p.action === "start" ? launcher.start(launchOpts) : launcher.restart(launchOpts);
         if (p.wait_ready === true) {
