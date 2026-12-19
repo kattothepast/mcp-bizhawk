@@ -56,11 +56,11 @@ function makeMockLauncher() {
       };
       return { ...state };
     },
-    restart(opts) {
-      this.stop();
+    async restart(opts) {
+      await this.stop();
       return this.start(opts);
     },
-    stop() {
+    async stop() {
       state = {
         running: false,
         pid: null,

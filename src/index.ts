@@ -133,7 +133,7 @@ async function main() {
         // Ignore HTTP close errors during shutdown.
       }
     }
-    launcher.stop();
+    await launcher.stop();
     bh.stop();
     process.exit(0);
   };
@@ -155,7 +155,7 @@ async function main() {
       });
     } catch (err) {
       process.stderr.write(`[mcp-bizhawk] FATAL: could not bind HTTP ${httpConfig.host}:${httpConfig.port}: ${err}\n`);
-      launcher.stop();
+      await launcher.stop();
       bh.stop();
       process.exit(1);
     }

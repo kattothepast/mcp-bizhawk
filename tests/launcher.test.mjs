@@ -1,32 +1,43 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BizhawkLauncher, DEFAULT_EMUHAWK_EXE, buildConfigGenScript } from "../dist/launcher.js";
+import {
+  BizhawkLauncher,
+  DEFAULT_EMUHAWK_EXE,
+  applyConfigOverrides,
+  buildConfigGenScript,
+} from "../dist/launcher.js";
 
-function createMockChild(pid = 1234) {
-  let exitListener = null;
+function createMockChild(pid = 1234, { autoExit = true } = {}) {
+  const exitListeners = new Set();
   const child = {
     pid,
     exitCode: null,
     killed: false,
     killCalls: 0,
-    kill() {
+    killSignals: [],
+    kill(signal) {
       child.killCalls += 1;
+      child.killSignals.push(signal);
       child.killed = true;
+      if (autoExit === true && child.exitCode === null) {
+        child.emitExit(0);
+      }
       return true;
     },
     once(event, listener) {
       if (event === "exit") {
-        exitListener = listener;
+        exitListeners.add(listener);
       }
       return child;
     },
     emitExit(code = 0) {
       child.exitCode = code;
-      if (exitListener) {
-        const fn = exitListener;
-        exitListener = null;
+      const listeners = [...exitListeners];
+      exitListeners.clear();
+      for (const fn of listeners) {
         fn();
       }
     },
@@ -54,11 +65,16 @@ function createHarness({
   existingPaths = [VALID_EXE, VALID_ROM, VALID_LUA, VALID_MOVIE],
   pids = [1001, 2002],
   hideWindow,
+  autoExit = true,
+  stopTimeoutMs = 50,
+  generateConfig,
+  spawn,
 } = {}) {
   const existing = new Set(existingPaths);
   const spawnCalls = [];
   const generateCalls = [];
   const removedFiles = [];
+  const rmCalls = [];
   const children = [];
   const hideCalls = [];
   let pidIdx = 0;
@@ -67,16 +83,21 @@ function createHarness({
     existsSync: (p) => existing.has(p),
     generateConfig: (opts) => {
       generateCalls.push(opts);
+      generateConfig?.(opts);
     },
-    rmSync: (p) => {
-      removedFiles.push(String(p));
+    rmSync: (p, opts) => {
+      const target = String(p);
+      removedFiles.push(target);
+      rmCalls.push({ path: target, opts });
     },
     spawn: (cmd, args, opts) => {
       spawnCalls.push({ cmd, args, opts });
-      const child = createMockChild(pids[pidIdx++] ?? 9999);
+      if (spawn) return spawn(cmd, args, opts);
+      const child = createMockChild(pids[pidIdx++] ?? 9999, { autoExit });
       children.push(child);
       return child;
     },
+    stopTimeoutMs,
     hideWindow:
       hideWindow ??
       ((pid) => {
@@ -90,7 +111,7 @@ function createHarness({
       }),
   });
 
-  return { launcher, spawnCalls, generateCalls, removedFiles, children, hideCalls };
+  return { launcher, spawnCalls, generateCalls, removedFiles, rmCalls, children, hideCalls };
 }
 
 describe("BizhawkLauncher", () => {
@@ -123,14 +144,27 @@ describe("BizhawkLauncher", () => {
     assert.throws(() => h.launcher.start(makeBaseOpts({ port: -5 })), /port/i);
   });
 
-  it("builds expected args without cores or movie", () => {
+  it("generates isolated temp config and builds expected args without cores or movie", () => {
     const { launcher, spawnCalls, generateCalls } = createHarness();
     const status = launcher.start(makeBaseOpts());
 
-    assert.equal(generateCalls.length, 0);
+    assert.equal(generateCalls.length, 1);
+    const gen = generateCalls[0];
+    assert.equal(gen.exe, VALID_EXE);
+    assert.equal(gen.cores, undefined);
+    assert.equal(gen.mute, undefined);
+    assert.equal(gen.unthrottled, undefined);
+    assert.equal(path.dirname(gen.baseCfgPath), os.tmpdir());
+    assert.equal(path.dirname(gen.finalCfgPath), os.tmpdir());
+    assert.equal(path.dirname(gen.saveRamRoot), os.tmpdir());
+    assert.match(path.basename(gen.baseCfgPath), /^bizhawk-mcp-base-.+\.ini$/);
+    assert.match(path.basename(gen.finalCfgPath), /^bizhawk-mcp-cfg-.+\.ini$/);
+    assert.match(path.basename(gen.saveRamRoot), /^bizhawk-mcp-saveram-.+$/);
+
     assert.equal(spawnCalls.length, 1);
     assert.equal(spawnCalls[0].cmd, VALID_EXE);
     assert.deepEqual(spawnCalls[0].args, [
+      `--config=${gen.finalCfgPath}`,
       "--socket_ip=127.0.0.1",
       "--socket_port=12345",
       `--lua=${VALID_LUA}`,
@@ -161,8 +195,10 @@ describe("BizhawkLauncher", () => {
     assert.deepEqual(gen.cores, { SNES: "BSNES", NES: "NesHawk" });
     assert.equal(path.dirname(gen.baseCfgPath), os.tmpdir());
     assert.equal(path.dirname(gen.finalCfgPath), os.tmpdir());
+    assert.equal(path.dirname(gen.saveRamRoot), os.tmpdir());
     assert.match(path.basename(gen.baseCfgPath), /^bizhawk-mcp-base-.+\.ini$/);
     assert.match(path.basename(gen.finalCfgPath), /^bizhawk-mcp-cfg-.+\.ini$/);
+    assert.match(path.basename(gen.saveRamRoot), /^bizhawk-mcp-saveram-.+$/);
 
     assert.equal(spawnCalls.length, 1);
     assert.deepEqual(spawnCalls[0].args, [
@@ -194,7 +230,7 @@ describe("BizhawkLauncher", () => {
   });
 
   it("reflects running vs exited status and cleans temp files on exit", () => {
-    const { launcher, children, generateCalls, removedFiles } = createHarness();
+    const { launcher, children, generateCalls, removedFiles, rmCalls } = createHarness();
     assert.deepEqual(launcher.status(), {
       running: false,
       pid: null,
@@ -217,30 +253,113 @@ describe("BizhawkLauncher", () => {
       cores: null,
       hidden: false,
     });
-    assert.deepEqual(removedFiles, [generateCalls[0].baseCfgPath, generateCalls[0].finalCfgPath]);
+    const gen = generateCalls[0];
+    assert.deepEqual(removedFiles, [gen.baseCfgPath, gen.finalCfgPath, gen.saveRamRoot]);
+    assert.ok(rmCalls.every((c) => c.opts?.recursive === true && c.opts?.force === true));
   });
 
-  it("stop kills running process, cleans temp files, and is idempotent", () => {
-    const { launcher, children, generateCalls, removedFiles } = createHarness();
+  it("cleans temp files including saveRamRoot when start fails", () => {
+    const hGen = createHarness({
+      generateConfig: () => {
+        throw new Error("config failed");
+      },
+    });
+    assert.throws(() => hGen.launcher.start(makeBaseOpts()), /config failed/);
+    assert.deepEqual(hGen.removedFiles, [
+      hGen.generateCalls[0].baseCfgPath,
+      hGen.generateCalls[0].finalCfgPath,
+      hGen.generateCalls[0].saveRamRoot,
+    ]);
+    assert.ok(hGen.rmCalls.every((c) => c.opts?.recursive === true && c.opts?.force === true));
+
+    const hSpawn = createHarness({
+      spawn: () => {
+        throw new Error("spawn failed");
+      },
+    });
+    assert.throws(() => hSpawn.launcher.start(makeBaseOpts()), /spawn failed/);
+    assert.deepEqual(hSpawn.removedFiles, [
+      hSpawn.generateCalls[0].baseCfgPath,
+      hSpawn.generateCalls[0].finalCfgPath,
+      hSpawn.generateCalls[0].saveRamRoot,
+    ]);
+    assert.ok(hSpawn.rmCalls.every((c) => c.opts?.recursive === true && c.opts?.force === true));
+  });
+
+  it("stop kills running process, cleans temp files, and is idempotent", async () => {
+    const { launcher, children, generateCalls, removedFiles, rmCalls } = createHarness();
     launcher.start(makeBaseOpts({ cores: { SNES: "BSNES" } }));
 
-    const first = launcher.stop();
+    const first = await launcher.stop();
     assert.deepEqual(first, { stopped: true, pid: 1001 });
     assert.equal(children[0].killCalls, 1);
-    assert.deepEqual(removedFiles, [generateCalls[0].baseCfgPath, generateCalls[0].finalCfgPath]);
+    const gen = generateCalls[0];
+    assert.deepEqual(removedFiles, [gen.baseCfgPath, gen.finalCfgPath, gen.saveRamRoot]);
+    assert.ok(rmCalls.every((c) => c.opts?.recursive === true && c.opts?.force === true));
     assert.equal(launcher.status().running, false);
 
-    const second = launcher.stop();
+    const second = await launcher.stop();
     assert.deepEqual(second, { stopped: false, pid: null });
     assert.equal(children[0].killCalls, 1);
   });
 
-  it("restart stops previous process and starts a new one", () => {
-    const { launcher, children, spawnCalls } = createHarness({ pids: [1001, 2002] });
+  it("stop waits for exit before resolving and removing temp files", async () => {
+    const { launcher, children, removedFiles, generateCalls } = createHarness({
+      autoExit: false,
+      stopTimeoutMs: 500,
+    });
     launcher.start(makeBaseOpts());
-    const next = launcher.restart(makeBaseOpts({ port: 54321 }));
 
+    let resolved = false;
+    const stopPromise = launcher.stop().then((res) => {
+      resolved = true;
+      return res;
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(resolved, false);
     assert.equal(children[0].killCalls, 1);
+    assert.deepEqual(removedFiles, []);
+
+    children[0].emitExit(0);
+    const res = await stopPromise;
+    assert.equal(resolved, true);
+    assert.deepEqual(res, { stopped: true, pid: 1001 });
+    const gen = generateCalls[0];
+    assert.deepEqual(removedFiles, [gen.baseCfgPath, gen.finalCfgPath, gen.saveRamRoot]);
+  });
+
+  it("stop times out gracefully with fallback SIGKILL when exit never fires", async () => {
+    const { launcher, children, removedFiles, generateCalls } = createHarness({
+      autoExit: false,
+      stopTimeoutMs: 25,
+    });
+    launcher.start(makeBaseOpts());
+
+    const res = await launcher.stop();
+    assert.deepEqual(res, { stopped: true, pid: 1001 });
+    assert.equal(children[0].killCalls, 2);
+    assert.deepEqual(children[0].killSignals, [undefined, "SIGKILL"]);
+    const gen = generateCalls[0];
+    assert.deepEqual(removedFiles, [gen.baseCfgPath, gen.finalCfgPath, gen.saveRamRoot]);
+    assert.equal(launcher.status().running, false);
+  });
+
+  it("restart waits for previous process to exit before starting a new one", async () => {
+    const { launcher, children, spawnCalls } = createHarness({
+      pids: [1001, 2002],
+      autoExit: false,
+      stopTimeoutMs: 500,
+    });
+    launcher.start(makeBaseOpts());
+
+    const restartPromise = launcher.restart(makeBaseOpts({ port: 54321 }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(children[0].killCalls, 1);
+    assert.equal(spawnCalls.length, 1);
+
+    children[0].emitExit(0);
+    const next = await restartPromise;
     assert.equal(spawnCalls.length, 2);
     assert.ok(spawnCalls[1].args.includes("--socket_port=54321"));
     assert.deepEqual(next, {
@@ -251,21 +370,86 @@ describe("BizhawkLauncher", () => {
       cores: null,
       hidden: true,
     });
+  });
 
-    // Late exit from the first child must not reset the restarted child.
+  it("late exit after timed-out restart does not reset the restarted child", async () => {
+    const { launcher, children } = createHarness({
+      pids: [1001, 2002],
+      autoExit: false,
+      stopTimeoutMs: 25,
+    });
+    launcher.start(makeBaseOpts());
+    await launcher.restart(makeBaseOpts({ port: 54321 }));
+
     children[0].emitExit(0);
     assert.equal(launcher.status().running, true);
     assert.equal(launcher.status().pid, 2002);
   });
 
-  it("generates temp config with mute: true when requested or BIZHAWK_MUTE=1", () => {
+  it("applyConfigOverrides rewrites Save RAM entries to unique subdirs and leaves others unchanged", () => {
+    const saveRamRoot = path.join(os.tmpdir(), `bizhawk-test-saveram-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    try {
+      const cfg = {
+        PreferredCores: { NES: "QuickNES" },
+        PathEntries: {
+          Paths: [
+            { Type: "Save RAM", Path: "./SaveRAM", System: "SNES" },
+            { Type: "Save RAM", Path: "./SaveRAM", System: "NES" },
+            { Type: "Save RAM", Path: "./SaveRAM", System: "Bad:Name/With*Chars?" },
+            { Type: "Save RAM", Path: "./SaveRAM", System: "" },
+            { Type: "Save RAM", Path: "./SaveRAM" },
+            { Type: "ROM", Path: ".", System: "SNES" },
+            { Type: "Savestates", Path: "./State", System: "SNES" },
+          ],
+        },
+      };
+
+      applyConfigOverrides(cfg, {
+        saveRamRoot,
+        cores: { SNES: "BSNES" },
+        mute: true,
+        unthrottled: true,
+      });
+
+      assert.deepEqual(cfg.PreferredCores, { NES: "QuickNES", SNES: "BSNES" });
+      assert.equal(cfg.SoundEnabled, false);
+      assert.equal(cfg.SoundEnabledNormal, false);
+      assert.equal(cfg.SoundEnabledRWFF, false);
+      assert.equal(cfg.Unthrottled, true);
+
+      assert.equal(fs.existsSync(saveRamRoot), true);
+      const saveRamEntries = cfg.PathEntries.Paths.filter((e) => e.Type === "Save RAM");
+      assert.equal(saveRamEntries.length, 5);
+      const seen = new Set();
+      for (const entry of saveRamEntries) {
+        assert.equal(path.isAbsolute(entry.Path), true);
+        assert.equal(path.dirname(entry.Path), saveRamRoot);
+        assert.equal(fs.existsSync(entry.Path), true);
+        assert.equal(seen.has(entry.Path.toLowerCase()), false);
+        seen.add(entry.Path.toLowerCase());
+      }
+      assert.equal(saveRamEntries[0].Path, path.join(saveRamRoot, "SNES"));
+      assert.equal(saveRamEntries[1].Path, path.join(saveRamRoot, "NES"));
+      assert.equal(saveRamEntries[3].Path, path.join(saveRamRoot, "default"));
+      assert.equal(saveRamEntries[4].Path, path.join(saveRamRoot, "default-2"));
+
+      const romEntry = cfg.PathEntries.Paths.find((e) => e.Type === "ROM");
+      const stateEntry = cfg.PathEntries.Paths.find((e) => e.Type === "Savestates");
+      assert.equal(romEntry.Path, ".");
+      assert.equal(stateEntry.Path, "./State");
+    } finally {
+      fs.rmSync(saveRamRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("generates temp config with mute: true when requested or BIZHAWK_MUTE=1", async () => {
     const { launcher, spawnCalls, generateCalls } = createHarness();
     launcher.start(makeBaseOpts({ mute: true }));
     assert.equal(generateCalls.length, 1);
     assert.equal(generateCalls[0].mute, true);
     assert.equal(generateCalls[0].cores, undefined);
     assert.equal(spawnCalls[0].args[0], `--config=${generateCalls[0].finalCfgPath}`);
-    launcher.stop();
+    await launcher.stop();
 
     const prev = process.env.BIZHAWK_MUTE;
     process.env.BIZHAWK_MUTE = "1";
@@ -275,10 +459,11 @@ describe("BizhawkLauncher", () => {
       assert.equal(h2.generateCalls.length, 1);
       assert.equal(h2.generateCalls[0].mute, true);
 
-      // Explicit mute: false overrides BIZHAWK_MUTE=1.
+      // Explicit mute: false overrides BIZHAWK_MUTE=1 (still generates config for Save RAM isolation).
       const h3 = createHarness();
       h3.launcher.start(makeBaseOpts({ mute: false }));
-      assert.equal(h3.generateCalls.length, 0);
+      assert.equal(h3.generateCalls.length, 1);
+      assert.equal(h3.generateCalls[0].mute, undefined);
     } finally {
       if (prev === undefined) delete process.env.BIZHAWK_MUTE;
       else process.env.BIZHAWK_MUTE = prev;
@@ -330,11 +515,11 @@ describe("BizhawkLauncher", () => {
     }
   });
 
-  it("stops the hider helper on stop() and on child exit", () => {
+  it("stops the hider helper on stop() and on child exit", async () => {
     const h1 = createHarness();
     h1.launcher.start(makeBaseOpts());
     assert.equal(h1.hideCalls[0].stopCalls, 0);
-    h1.launcher.stop();
+    await h1.launcher.stop();
     assert.equal(h1.hideCalls[0].stopCalls, 1);
 
     const h2 = createHarness();
@@ -367,12 +552,12 @@ describe("BizhawkLauncher", () => {
     assert.match(script, /\.Kill\(\)/);
   });
 
-  it("generates temp config with unthrottled: true when requested or BIZHAWK_UNTHROTTLED=1", () => {
+  it("generates temp config with unthrottled: true when requested or BIZHAWK_UNTHROTTLED=1", async () => {
     const { launcher, generateCalls } = createHarness();
     launcher.start(makeBaseOpts({ unthrottled: true }));
     assert.equal(generateCalls.length, 1);
     assert.equal(generateCalls[0].unthrottled, true);
-    launcher.stop();
+    await launcher.stop();
 
     const prev = process.env.BIZHAWK_UNTHROTTLED;
     process.env.BIZHAWK_UNTHROTTLED = "1";
@@ -382,10 +567,11 @@ describe("BizhawkLauncher", () => {
       assert.equal(h2.generateCalls.length, 1);
       assert.equal(h2.generateCalls[0].unthrottled, true);
 
-      // Explicit unthrottled: false overrides BIZHAWK_UNTHROTTLED=1.
+      // Explicit unthrottled: false overrides BIZHAWK_UNTHROTTLED=1 (still generates config for Save RAM isolation).
       const h3 = createHarness();
       h3.launcher.start(makeBaseOpts({ unthrottled: false }));
-      assert.equal(h3.generateCalls.length, 0);
+      assert.equal(h3.generateCalls.length, 1);
+      assert.equal(h3.generateCalls[0].unthrottled, undefined);
     } finally {
       if (prev === undefined) delete process.env.BIZHAWK_UNTHROTTLED;
       else process.env.BIZHAWK_UNTHROTTLED = prev;

@@ -78,7 +78,7 @@ async function withSession({ label, rom, cores }, fn) {
     try {
       await callToolJson(srv, "bizhawk_launch", { action: "stop" }, opts);
     } catch {
-      launcher.stop();
+      await launcher.stop();
     }
     try {
       await srv.stop();

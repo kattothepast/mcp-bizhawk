@@ -76,10 +76,10 @@ describe("Milestone 8 features", () => {
       start() {
         return { running: true, pid: 1234, rom: "game.sfc", exe: "EmuHawk.exe", cores: null };
       },
-      stop() {
+      async stop() {
         return { stopped: true, pid: 1234 };
       },
-      restart() {
+      async restart() {
         return this.start();
       },
       status() {
@@ -103,11 +103,11 @@ describe("Milestone 8 features", () => {
       start() {
         return { running: true, pid: 9999, rom: "game.sfc", exe: "EmuHawk.exe", cores: null };
       },
-      stop() {
+      async stop() {
         stopped = true;
         return { stopped: true, pid: 9999 };
       },
-      restart() {
+      async restart() {
         return this.start();
       },
       status() {

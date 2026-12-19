@@ -181,12 +181,12 @@ test("bizhawk_launch status, start, restart, stop with mock launcher and missing
       running = true;
       return { running: true, pid: 4321, rom: opts.rom, exe: opts.exe ?? "EmuHawk.exe", cores: opts.cores ?? null };
     },
-    restart(opts) {
+    async restart(opts) {
       recorded.push({ op: "restart", opts });
       running = true;
       return { running: true, pid: 5432, rom: opts.rom, exe: opts.exe ?? "EmuHawk.exe", cores: opts.cores ?? null };
     },
-    stop() {
+    async stop() {
       recorded.push({ op: "stop" });
       const was = running;
       running = false;

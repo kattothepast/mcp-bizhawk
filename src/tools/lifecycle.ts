@@ -238,7 +238,7 @@ export async function handleLifecycleTool(
         return ok(JSON.stringify(launcher.status()));
       }
       if (p.action === "stop") {
-        return ok(JSON.stringify(launcher.stop()));
+        return ok(JSON.stringify(await launcher.stop()));
       }
       if (p.action === "start" || p.action === "restart") {
         if (typeof p.rom !== "string" || p.rom.length === 0) {
@@ -283,7 +283,7 @@ export async function handleLifecycleTool(
             status = launcher.start(launchOpts);
           }
         } else {
-          status = p.action === "start" ? launcher.start(launchOpts) : launcher.restart(launchOpts);
+          status = p.action === "start" ? launcher.start(launchOpts) : await launcher.restart(launchOpts);
         }
         if (p.wait_ready === true) {
           const timeoutMs = typeof p.timeout_ms === "number" ? p.timeout_ms : 20000;
@@ -296,7 +296,7 @@ export async function handleLifecycleTool(
               const remaining = deadline - Date.now();
               if (remaining <= 0) {
                 if (!status.reused) {
-                  launcher.stop();
+                  await launcher.stop();
                 }
                 throw new Error(`BizHawk did not become ready within ${timeoutMs}ms`);
               }

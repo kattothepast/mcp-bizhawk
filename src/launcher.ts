@@ -11,11 +11,13 @@ import {
 } from "./window-hider.js";
 
 export const DEFAULT_EMUHAWK_EXE = "C:\\Users\\cody\\Projects\\bizhawk-mcp\\EmuHawk.exe";
+export const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 
 export interface GenerateConfigOptions {
   exe: string;
   baseCfgPath: string;
   finalCfgPath: string;
+  saveRamRoot: string;
   cores?: Record<string, string>;
   mute?: boolean;
   unthrottled?: boolean;
@@ -62,6 +64,7 @@ export interface LauncherDeps {
   existsSync?: (p: string) => boolean;
   rmSync?: typeof fs.rmSync;
   hideWindow?: WindowHiderFn;
+  stopTimeoutMs?: number;
 }
 
 function psQuote(s: string): string {
@@ -128,6 +131,61 @@ export function buildConfigGenScript(exe: string, baseCfgPath: string): string {
   ].join("\n");
 }
 
+function sanitizeSystemDirName(system: unknown): string {
+  if (typeof system !== "string") return "default";
+  const cleaned = system
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  return cleaned.length > 0 ? cleaned : "default";
+}
+
+export function applyConfigOverrides(
+  cfg: Record<string, unknown>,
+  opts: Pick<GenerateConfigOptions, "saveRamRoot" | "cores" | "mute" | "unthrottled">,
+): Record<string, unknown> {
+  const existingCores =
+    cfg.PreferredCores && typeof cfg.PreferredCores === "object" && !Array.isArray(cfg.PreferredCores)
+      ? (cfg.PreferredCores as Record<string, unknown>)
+      : {};
+  cfg.PreferredCores = { ...existingCores, ...(opts.cores ?? {}) };
+  if (opts.mute) {
+    cfg.SoundEnabled = false;
+    cfg.SoundEnabledNormal = false;
+    cfg.SoundEnabledRWFF = false;
+  }
+  if (opts.unthrottled) {
+    cfg.Unthrottled = true;
+  }
+
+  fs.mkdirSync(opts.saveRamRoot, { recursive: true });
+  const pathEntries =
+    cfg.PathEntries && typeof cfg.PathEntries === "object" && !Array.isArray(cfg.PathEntries)
+      ? (cfg.PathEntries as Record<string, unknown>)
+      : null;
+  const paths = pathEntries && Array.isArray(pathEntries.Paths) ? pathEntries.Paths : null;
+  if (paths) {
+    const usedNames = new Set<string>();
+    for (const entry of paths) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      if (rec.Type !== "Save RAM") continue;
+      const baseName = sanitizeSystemDirName(rec.System);
+      let dirName = baseName;
+      let suffix = 2;
+      while (usedNames.has(dirName.toLowerCase())) {
+        dirName = `${baseName}-${suffix++}`;
+      }
+      usedNames.add(dirName.toLowerCase());
+      const saveRamDir = path.join(opts.saveRamRoot, dirName);
+      fs.mkdirSync(saveRamDir, { recursive: true });
+      rec.Path = saveRamDir;
+    }
+  }
+
+  return cfg;
+}
+
 export function generateBizhawkConfig(opts: GenerateConfigOptions): void {
   // A bare partial JSON --config hangs EmuHawk; generate a full default config first.
   const script = buildConfigGenScript(opts.exe, opts.baseCfgPath);
@@ -146,19 +204,7 @@ export function generateBizhawkConfig(opts: GenerateConfigOptions): void {
 
   const raw = fs.readFileSync(opts.baseCfgPath, "utf8").replace(/^\uFEFF/, "");
   const cfg = JSON.parse(raw) as Record<string, unknown>;
-  const existingCores =
-    cfg.PreferredCores && typeof cfg.PreferredCores === "object" && !Array.isArray(cfg.PreferredCores)
-      ? (cfg.PreferredCores as Record<string, unknown>)
-      : {};
-  cfg.PreferredCores = { ...existingCores, ...(opts.cores ?? {}) };
-  if (opts.mute) {
-    cfg.SoundEnabled = false;
-    cfg.SoundEnabledNormal = false;
-    cfg.SoundEnabledRWFF = false;
-  }
-  if (opts.unthrottled) {
-    cfg.Unthrottled = true;
-  }
+  applyConfigOverrides(cfg, opts);
   fs.writeFileSync(opts.finalCfgPath, JSON.stringify(cfg, null, 2), "utf8");
 }
 
@@ -190,6 +236,7 @@ export class BizhawkLauncher {
   private hidden = false;
   private warning: string | null = null;
   private tempFiles: string[] = [];
+  private stopping: Promise<{ stopped: boolean; pid: number | null }> | null = null;
 
   constructor(deps: LauncherDeps = {}) {
     this.deps = {
@@ -205,6 +252,7 @@ export class BizhawkLauncher {
       existsSync: deps.existsSync ?? fs.existsSync,
       rmSync: deps.rmSync ?? fs.rmSync,
       hideWindow: deps.hideWindow ?? hideMainWindow,
+      stopTimeoutMs: deps.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS,
     };
   }
 
@@ -215,9 +263,9 @@ export class BizhawkLauncher {
   private removeFiles(files: readonly string[]): void {
     for (const file of files) {
       try {
-        this.deps.rmSync(file, { force: true });
+        this.deps.rmSync(file, { recursive: true, force: true });
       } catch {
-        // Ignore cleanup failures for temporary config files.
+        // Ignore cleanup failures for temporary config files and Save RAM directories.
       }
     }
   }
@@ -283,30 +331,27 @@ export class BizhawkLauncher {
     const unthrottled = opts.unthrottled ?? isUnthrottledEnvEnabled();
     const visible = opts.visible ?? isVisibleEnvEnabled();
     const hidden = !visible;
-    const needsConfig = hasCores || mute || unthrottled;
     const tempFiles: string[] = [];
-    const cfgArg: string[] = [];
 
     let child: SpawnedProcess;
     try {
-      if (needsConfig) {
-        const id = crypto.randomUUID();
-        const baseCfgPath = path.join(os.tmpdir(), `bizhawk-mcp-base-${id}.ini`);
-        const finalCfgPath = path.join(os.tmpdir(), `bizhawk-mcp-cfg-${id}.ini`);
-        tempFiles.push(baseCfgPath, finalCfgPath);
-        this.deps.generateConfig({
-          exe,
-          baseCfgPath,
-          finalCfgPath,
-          ...(hasCores ? { cores: opts.cores } : {}),
-          ...(mute ? { mute: true } : {}),
-          ...(unthrottled ? { unthrottled: true } : {}),
-        });
-        cfgArg.push(`--config=${finalCfgPath}`);
-      }
+      const id = crypto.randomUUID();
+      const baseCfgPath = path.join(os.tmpdir(), `bizhawk-mcp-base-${id}.ini`);
+      const finalCfgPath = path.join(os.tmpdir(), `bizhawk-mcp-cfg-${id}.ini`);
+      const saveRamRoot = path.join(os.tmpdir(), `bizhawk-mcp-saveram-${id}`);
+      tempFiles.push(baseCfgPath, finalCfgPath, saveRamRoot);
+      this.deps.generateConfig({
+        exe,
+        baseCfgPath,
+        finalCfgPath,
+        saveRamRoot,
+        ...(hasCores ? { cores: opts.cores } : {}),
+        ...(mute ? { mute: true } : {}),
+        ...(unthrottled ? { unthrottled: true } : {}),
+      });
 
       const args = [
-        ...cfgArg,
+        `--config=${finalCfgPath}`,
         `--socket_ip=${opts.host}`,
         `--socket_port=${opts.port}`,
         `--lua=${opts.luaPath}`,
@@ -348,7 +393,10 @@ export class BizhawkLauncher {
     return this.status();
   }
 
-  stop(): { stopped: boolean; pid: number | null } {
+  async stop(): Promise<{ stopped: boolean; pid: number | null }> {
+    if (this.stopping) {
+      return this.stopping;
+    }
     if (!this.isRunning()) {
       this.cleanupTempAndReset();
       return { stopped: false, pid: null };
@@ -356,17 +404,62 @@ export class BizhawkLauncher {
 
     const child = this.child!;
     const pid = child.pid ?? null;
-    try {
-      child.kill();
-    } catch {
-      // Ignore kill errors if the process already exited.
-    }
-    this.cleanupTempAndReset();
-    return { stopped: true, pid };
+
+    const run = async (): Promise<{ stopped: boolean; pid: number | null }> => {
+      let exited = child.exitCode !== null;
+      let resolveExit: (() => void) | null = null;
+      child.once("exit", () => {
+        exited = true;
+        const fn = resolveExit;
+        resolveExit = null;
+        fn?.();
+      });
+
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill errors if the process already exited.
+      }
+
+      if (!exited && child.exitCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            resolveExit = null;
+            if (child.exitCode === null) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Ignore fallback kill errors if the process already exited.
+              }
+            }
+            resolve();
+          }, this.deps.stopTimeoutMs);
+          timer.unref?.();
+
+          resolveExit = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+
+      if (this.child === child) {
+        this.cleanupTempAndReset();
+      }
+      return { stopped: true, pid };
+    };
+
+    const promise = run().finally(() => {
+      if (this.stopping === promise) {
+        this.stopping = null;
+      }
+    });
+    this.stopping = promise;
+    return promise;
   }
 
-  restart(opts: LaunchOptions): LauncherStatus {
-    this.stop();
+  async restart(opts: LaunchOptions): Promise<LauncherStatus> {
+    await this.stop();
     return this.start(opts);
   }
 
