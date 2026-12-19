@@ -92,6 +92,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
         movie: { type: "string", description: "Optional path to a .bk2 movie file passed via --movie=." },
         exe: { type: "string", description: "Optional override path to EmuHawk.exe." },
         mute: { type: "boolean", description: "Disable emulator sound output in the generated config (defaults to BIZHAWK_MUTE env var when omitted)." },
+        unthrottled: { type: "boolean", description: "Start with Config.Unthrottled=true in the generated config so multi-frame runs execute at full CPU speed (defaults to BIZHAWK_UNTHROTTLED env var when omitted)." },
         visible: { type: "boolean", description: "Show the EmuHawk main window instead of hiding it at startup (defaults to BIZHAWK_VISIBLE env var when omitted; hidden by default)." },
         reuse: { type: "boolean", default: false, description: "For 'start'. When true and a managed EmuHawk instance is already running with the same ROM path, reuse it and return { ...status, reused: true } instead of launching a new process. Errors if a different ROM is running." },
         wait_ready: { type: "boolean", default: false, description: "For 'start'/'restart'. Poll the bridge with ping until ready before returning." },
@@ -126,14 +127,15 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "bizhawk_speed",
     description:
-      "Get or set BizHawk emulation speed and frameskip. 'get' returns turbo status and approximate framerate; 'set' applies speed percent (1..6400) and/or frameskip (0..60) — at least one is required.",
+      "Get or set BizHawk emulation speed, frameskip, and unthrottled mode. 'get' returns turbo status, approximate framerate, and the last percent/frameskip/unthrottled values set via this bridge; 'set' applies percent (1..6400 via client.speedmode), frameskip (0..60 via client.frameskip), and/or unthrottled (boolean via emu.limitframerate) — at least one is required. For one-off fast stepping without toggling back, pass fast: true on bizhawk_frame_advance, bizhawk_play_input_sequence, or bizhawk_wait_for.",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
-        action: { type: "string", enum: ["get", "set"], description: "'get' queries speed status; 'set' updates percent and/or frameskip." },
+        action: { type: "string", enum: ["get", "set"], description: "'get' queries speed status; 'set' updates percent, frameskip, and/or unthrottled." },
         percent: { type: "integer", minimum: 1, maximum: 6400, description: "For 'set'. Target emulation speed percentage (1..6400)." },
         frameskip: { type: "integer", minimum: 0, maximum: 60, description: "For 'set'. Frameskip count (0..60)." },
+        unthrottled: { type: "boolean", description: "For 'set'. True disables the frame-rate limiter (emu.limitframerate(false)) to run at full CPU speed; false re-enables it." },
       },
       additionalProperties: false,
     },
@@ -263,6 +265,7 @@ export async function handleLifecycleTool(
           ...(typeof p.movie === "string" && p.movie.length > 0 ? { movie: p.movie } : {}),
           ...(typeof p.exe === "string" && p.exe.length > 0 ? { exe: p.exe } : {}),
           ...(typeof p.mute === "boolean" ? { mute: p.mute } : {}),
+          ...(typeof p.unthrottled === "boolean" ? { unthrottled: p.unthrottled } : {}),
           ...(typeof p.visible === "boolean" ? { visible: p.visible } : {}),
         };
         let status: LauncherStatus & { reused?: boolean };
@@ -363,12 +366,13 @@ export async function handleLifecycleTool(
         return ok(JSON.stringify(r));
       }
       if (p.action === "set") {
-        if (p.percent === undefined && p.frameskip === undefined) {
-          throw new Error("bizhawk_speed(action='set') requires at least one of 'percent' or 'frameskip'");
+        if (p.percent === undefined && p.frameskip === undefined && p.unthrottled === undefined) {
+          throw new Error("bizhawk_speed(action='set') requires at least one of 'percent', 'frameskip', or 'unthrottled'");
         }
         const params: Record<string, unknown> = {};
         if (p.percent !== undefined) params.percent = p.percent;
         if (p.frameskip !== undefined) params.frameskip = p.frameskip;
+        if (typeof p.unthrottled === "boolean") params.unthrottled = p.unthrottled;
         const r = await bh.call("set_speed", params);
         return ok(JSON.stringify(r));
       }

@@ -187,18 +187,43 @@ with urllib.request.urlopen(req) as resp:
 
 In HTTP mode, the server does **not** exit when `stdin` closes, so it can run safely in the background. Stop EmuHawk with `bizhawk_launch` (`action: "stop"`), or shut down the whole server with `Ctrl+C` (`SIGINT`/`SIGTERM` cleanly closes HTTP, stops `EmuHawk.exe`, and closes the BizHawk TCP listener).
 
+## Agent guide: fewer turns, fewer tokens, faster runs
+
+`mcp-bizhawk` pauses on load (`hold-while-idle`) and pays roughly one frame per bridge round-trip. Agents waste the most turns and tokens by relaunching EmuHawk, stepping one frame at a time, dumping raw RAM, or taking unnecessary screenshots. Follow this checklist:
+
+| Goal | Prefer | Avoid |
+|------|--------|-------|
+| Keep EmuHawk warm across calls/scripts | `npm run start:http` + `bizhawk_launch({ action: "start", reuse: true, wait_ready: true })` | Spawning a new stdio server or restarting EmuHawk per check |
+| Avoid focus-stealing & audio | Default hidden launch + `mute: true` (pass `visible: true` only to inspect an error/firmware dialog) | Passing `visible: true` for routine checks |
+| Switch ROMs on the same core | `bizhawk_load_rom` (clears breakpoints/snapshots/mem-states in place) | `bizhawk_launch(stop)` + `start` |
+| Skip boot, cutscenes, or long waits | `bizhawk_frame_advance` / `bizhawk_wait_for` / `bizhawk_play_input_sequence` with **`fast: true`** (auto-restores throttling), or `bizhawk_launch({ unthrottled: true })` / `bizhawk_speed({ action: "set", unthrottled: true })` | Stepping 600+ frames at 60 fps or calling `bizhawk_speed` twice around one call |
+| Hold a button or play ≥10 frames | `bizhawk_play_input_sequence` (combine `observe_memory`, `stop_on_memory_change`, and `screenshot_every`) or `bizhawk_wait_for` with `hold_buttons` | Looping `bizhawk_press_buttons` + `bizhawk_frame_advance(1)` |
+| Wait for a state change | `bizhawk_wait_for` (`eq`/`ne`/`gt`/`lt`/`changed`/`bit_set`/`bit_clear`, with `poll_interval` when frame-exactness isn't needed) | Polling `bizhawk_read*` in a loop |
+| Read or edit known game fields | `bizhawk_observe` / `bizhawk_write_layout` (one round-trip per group; add `raw: true` if you don't need formatted labels) | Multiple `bizhawk_read8`/`16`/`32` calls |
+| Read/write contiguous bytes (>4) | `bizhawk_read_range` / `bizhawk_write_range` (up to 4096 bytes/call) | Looping single-byte reads/writes |
+| Find unknown RAM addresses | `bizhawk_memory_snapshot` (`save` → act → `diff` with tight `max_results`, then `delete`) or `bizhawk_memory_search` (`first` → `next`) | Dumping whole memory regions into context |
+| Visual checks | Omit `screenshot` while probing memory; enable `screenshot: true` on `bizhawk_observe` or call `bizhawk_screenshot` only when pixels actually matter | Attaching screenshots on every turn |
+| Rapid branching / rollback | `bizhawk_mem_state` (`save`/`load`, up to 16 RAM slots, no disk I/O) | `bizhawk_save_state` / `bizhawk_load_state` unless persisting across restarts |
+| Registers, disassembly, breakpoints | Pass `names` on `bizhawk_get_registers`; load `.sym` once with `bizhawk_symbols` and pass `symbol`; filter hot breakpoints with `value`/`mask`/`op` | Dumping all registers every hit or logging unfiltered hot writes |
+
+**Notes on speed:**
+- `fast: true` calls `emu.limitframerate(false)` for the duration of that call and restores `emu.limitframerate(true)` on return or error — unless you already set `unthrottled: true` via `bizhawk_speed`. (If you launched with `unthrottled: true` / `BIZHAWK_UNTHROTTLED=1` and want it to stay unthrottled across `fast: true` calls, either omit `fast: true` or call `bizhawk_speed({ action: "set", unthrottled: true })` once so the bridge tracks it.)
+- Single-call reads/writes while paused are bound by TCP round-trip, not emulation speed; `fast: true` / `unthrottled` speeds up multi-frame stepping.
+
 ## Configuration
 
-| Env var             | Default     | Purpose                                                           |
-|---------------------|-------------|-------------------------------------------------------------------|
-| `BIZHAWK_HOST`      | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
-| `BIZHAWK_PORT`      | `8766`      | TCP port to listen on for BizHawk                                 |
-| `BIZHAWK_HTTP_PORT` | *(unset)*   | Enable persistent stateless Streamable HTTP MCP mode on this port (`0..65535`); default is stdio when unset (use `--http` for port `8767`, or `--http-port <port>`) |
-| `BIZHAWK_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP MCP mode (override via `--http-host <host>`; loopback-only by default) |
-| `BIZHAWK_LAYOUTS`   | `./layouts` | Directory containing `*.json` memory layout files                 |
-| `BIZHAWK_SYMBOLS`   | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
-| `BIZHAWK_EXE`       | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
-| `BIZHAWK_VISIBLE`   | *(unset)*   | Set to `1` or `true` to show the `EmuHawk.exe` window on `bizhawk_launch` (hidden by default; explicit `visible` argument overrides) |
+| Env var               | Default     | Purpose                                                           |
+|-----------------------|-------------|-------------------------------------------------------------------|
+| `BIZHAWK_HOST`        | `127.0.0.1` | TCP host to listen on for BizHawk                                 |
+| `BIZHAWK_PORT`        | `8766`      | TCP port to listen on for BizHawk                                 |
+| `BIZHAWK_HTTP_PORT`   | *(unset)*   | Enable persistent stateless Streamable HTTP MCP mode on this port (`0..65535`); default is stdio when unset (use `--http` for port `8767`, or `--http-port <port>`) |
+| `BIZHAWK_HTTP_HOST`   | `127.0.0.1` | Bind host for HTTP MCP mode (override via `--http-host <host>`; loopback-only by default) |
+| `BIZHAWK_LAYOUTS`     | `./layouts` | Directory containing `*.json` memory layout files                 |
+| `BIZHAWK_SYMBOLS`     | *(unset)*   | Optional symbol file to load on startup (auto-detects WLA-DX `.sym`, No$cash `.sym`, Mesen `.mlb`, ca65 `.dbg`, FCEUX `.nl`) |
+| `BIZHAWK_EXE`         | `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe` | Default `EmuHawk.exe` path for `bizhawk_launch` and `npm run test:live` |
+| `BIZHAWK_MUTE`        | *(unset)*   | Set to `1` or `true` to disable sound in the generated config on `bizhawk_launch` (explicit `mute` argument overrides) |
+| `BIZHAWK_UNTHROTTLED` | *(unset)*   | Set to `1` or `true` to launch with `Config.Unthrottled=true` in the generated config (explicit `unthrottled` argument overrides) |
+| `BIZHAWK_VISIBLE`     | *(unset)*   | Set to `1` or `true` to show the `EmuHawk.exe` window on `bizhawk_launch` (hidden by default; explicit `visible` argument overrides) |
 
 ## Fork additions (vs. upstream `dmang-dev/mcp-bizhawk` 0.2.0)
 
@@ -231,11 +256,11 @@ This fork preserves upstream's inverted-socket architecture and MIT license, and
 | `bizhawk_layers` | Get/toggle SNES (`bg1`–`bg4`, `obj1`–`obj4`) or NES (`background`, `sprites`) layers (returns a `warning` if requested layers do not change) |
 | `bizhawk_load_rom` | Load a ROM into the running BizHawk instance (clears breakpoints, snapshots, and in-memory savestates; preserves paused state) |
 | `bizhawk_close_rom` | Close the currently loaded ROM (`client.closerom()`) and clear active breakpoints, snapshots, in-memory savestates, and cached system ID |
-| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process (main window hidden at startup by default; pass `visible: true` or set `BIZHAWK_VISIBLE=1` to show it). Supports automatic full-config generation for `PreferredCores` overrides (`cores`) and `mute`, optional `movie` (`--movie=`), optional `reuse: true` (for `action: "start"`, reuses an already-running instance with the same ROM instead of failing; returns `reused: true`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`). Note: hiding is startup-only (a brief ~5s pass on `MainWindowHandle`); owned error/firmware dialogs hide with the main window (use `visible: true` to inspect them), and if EmuHawk re-shows its main window later it stays visible. |
+| `bizhawk_launch` | Start, stop, restart, or inspect a managed `EmuHawk.exe` process (main window hidden at startup by default; pass `visible: true` or set `BIZHAWK_VISIBLE=1` to show it). Supports automatic full-config generation for `PreferredCores` overrides (`cores`), `mute`, and `unthrottled`, optional `movie` (`--movie=`), optional `reuse: true` (for `action: "start"`, reuses an already-running instance with the same ROM instead of failing; returns `reused: true`), optional `wait_ready: true` + `timeout_ms` polling, and optional `exe` override (defaults to `BIZHAWK_EXE` or `C:\Users\cody\Projects\bizhawk-mcp\EmuHawk.exe`). Note: hiding is startup-only (a brief ~5s pass on `MainWindowHandle`); owned error/firmware dialogs hide with the main window (use `visible: true` to inspect them), and if EmuHawk re-shows its main window later it stays visible. |
 | `bizhawk_movie` | Inspect or control `.bk2` movies (`status`, `play`, `stop`, `save`, `set_readonly`, `get_input`) |
-| `bizhawk_speed` | Query (`isturbo`, `approx_framerate`) or set emulation speed (`percent` 1–6400 via `client.speedmode`) and `frameskip` (0–60 via `client.frameskip`) |
+| `bizhawk_speed` | Query (`isturbo`, `approx_framerate`, plus last-set `percent`, `frameskip`, `unthrottled`) or set emulation speed (`percent` 1–6400 via `client.speedmode`), `frameskip` (0–60 via `client.frameskip`), and/or `unthrottled` (boolean via `emu.limitframerate`) |
 | `bizhawk_scan_pattern` | AOB byte-pattern scan with full-byte (`??` / `?`) and nibble (`?F` / `A?`) wildcards; optional symbol annotation when symbols are loaded |
-| `bizhawk_wait_for` | Step frames up to `max_frames` (optionally holding buttons) until a raw address or `layout`/`group`/`field` satisfies `eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `changed`, `bit_set`, or `bit_clear` (or a `pause_on_hit` breakpoint pauses execution) |
+| `bizhawk_wait_for` | Step frames up to `max_frames` (optionally holding buttons, `fast: true` to unthrottle temporarily) until a raw address or `layout`/`group`/`field` satisfies `eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `changed`, `bit_set`, or `bit_clear` (or a `pause_on_hit` breakpoint pauses execution) |
 
 ### Layout field formatting (`bizhawk_observe`)
 
@@ -257,7 +282,7 @@ For `bizhawk_layers` on SNES in BizHawk 2.11, only the **`BSNES`** (v087) core i
 Additional BizHawk 2.11 Lua API limitations:
 
 - **`bizhawk_movie`:** BizHawk 2.11 Lua does not expose `movie.record()`. Initiate recording via CLI (`--movie=` in `bizhawk_launch`), the BizHawk UI, or `set_readonly(false)` on a loaded movie.
-- **`bizhawk_speed`:** BizHawk 2.11 does not expose `client.unthrottle` or `console.getlog`.
+- **`bizhawk_speed`:** BizHawk 2.11 does not expose `client.unthrottle` or `console.getlog`, so `unthrottled` uses `emu.limitframerate(false)` / `true` instead.
 
 *(Note: BizHawk Lua callbacks capture exact `addr`, `val`, and `registers` at the hit instant, while `pause_on_hit` pauses at the **end of the current frame**.)*
 
@@ -273,7 +298,7 @@ Additional BizHawk 2.11 Lua API limitations:
 | `bizhawk_read_range` | Read up to 4096 bytes as a byte array |
 | `bizhawk_write_range` | Write up to 4096 bytes from a byte array |
 | `bizhawk_press_buttons` | Set joypad state for one player; keys are button names, values booleans |
-| `bizhawk_frame_advance` | Step the emulator by N frames |
+| `bizhawk_frame_advance` | Step the emulator by N frames (optional `fast: true` to unthrottle temporarily) |
 | `bizhawk_pause` / `bizhawk_unpause` | Pause / resume emulation |
 | `bizhawk_reset` | Reset the loaded core |
 | `bizhawk_screenshot` | Save a PNG of the current display to a path |

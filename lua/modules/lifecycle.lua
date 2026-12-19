@@ -261,6 +261,8 @@ return function(ctx, handlers)
         local was_paused = is_paused()
         ctx.set_bp_paused(false)
         if was_paused and CAPS.unpause then do_unpause() end
+        local temp_fast = (p.fast == true) and CAPS.limitframerate and (ctx.speed_state.unthrottled ~= true)
+        if temp_fast then emu.limitframerate(false) end
         local ok, res = pcall(function()
             local last_val = initial
             for f = 1, max_frames do
@@ -303,6 +305,7 @@ return function(ctx, handlers)
                 frame          = CAPS.framecount and emu.framecount() or nil,
             }
         end)
+        if temp_fast then emu.limitframerate(true) end
         if was_paused and CAPS.pause then do_pause() end
         if not ok then error(res, 0) end
         return res

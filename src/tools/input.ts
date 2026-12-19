@@ -183,6 +183,11 @@ export const INPUT_TOOLS: Tool[] = [
             },
           },
         },
+        fast: {
+          type: "boolean",
+          default: false,
+          description: "Optional. Temporarily disable the frame-rate limiter (emu.limitframerate(false)) for this playback call and restore it on return/error (no-op if already unthrottled via bizhawk_speed).",
+        },
       },
       additionalProperties: false,
     },
@@ -221,6 +226,7 @@ export async function handleInputTool(
       if (p.screenshot_prefix      !== undefined) params.screenshot_prefix      = p.screenshot_prefix;
       if (p.observe_memory         !== undefined) params.observe_memory         = p.observe_memory;
       if (p.stop_on_memory_change  !== undefined) params.stop_on_memory_change  = p.stop_on_memory_change;
+      if (p.fast === true)                        params.fast                   = true;
       const r = await bh.call<{
         played: number;
         final_framecount?: number;

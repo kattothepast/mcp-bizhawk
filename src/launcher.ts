@@ -18,6 +18,7 @@ export interface GenerateConfigOptions {
   finalCfgPath: string;
   cores?: Record<string, string>;
   mute?: boolean;
+  unthrottled?: boolean;
 }
 
 export interface LaunchOptions {
@@ -29,6 +30,7 @@ export interface LaunchOptions {
   cores?: Record<string, string>;
   movie?: string;
   mute?: boolean;
+  unthrottled?: boolean;
   visible?: boolean;
 }
 
@@ -154,11 +156,20 @@ export function generateBizhawkConfig(opts: GenerateConfigOptions): void {
     cfg.SoundEnabledNormal = false;
     cfg.SoundEnabledRWFF = false;
   }
+  if (opts.unthrottled) {
+    cfg.Unthrottled = true;
+  }
   fs.writeFileSync(opts.finalCfgPath, JSON.stringify(cfg, null, 2), "utf8");
 }
 
 function isMuteEnvEnabled(): boolean {
   const val = process.env.BIZHAWK_MUTE;
+  if (!val) return false;
+  return val === "1" || val.toLowerCase() === "true";
+}
+
+function isUnthrottledEnvEnabled(): boolean {
+  const val = process.env.BIZHAWK_UNTHROTTLED;
   if (!val) return false;
   return val === "1" || val.toLowerCase() === "true";
 }
@@ -269,9 +280,10 @@ export class BizhawkLauncher {
 
     const hasCores = opts.cores !== undefined && Object.keys(opts.cores).length > 0;
     const mute = opts.mute ?? isMuteEnvEnabled();
+    const unthrottled = opts.unthrottled ?? isUnthrottledEnvEnabled();
     const visible = opts.visible ?? isVisibleEnvEnabled();
     const hidden = !visible;
-    const needsConfig = hasCores || mute;
+    const needsConfig = hasCores || mute || unthrottled;
     const tempFiles: string[] = [];
     const cfgArg: string[] = [];
 
@@ -288,6 +300,7 @@ export class BizhawkLauncher {
           finalCfgPath,
           ...(hasCores ? { cores: opts.cores } : {}),
           ...(mute ? { mute: true } : {}),
+          ...(unthrottled ? { unthrottled: true } : {}),
         });
         cfgArg.push(`--config=${finalCfgPath}`);
       }

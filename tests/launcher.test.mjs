@@ -366,4 +366,29 @@ describe("BizhawkLauncher", () => {
     assert.match(script, /ShowWindow/);
     assert.match(script, /\.Kill\(\)/);
   });
+
+  it("generates temp config with unthrottled: true when requested or BIZHAWK_UNTHROTTLED=1", () => {
+    const { launcher, generateCalls } = createHarness();
+    launcher.start(makeBaseOpts({ unthrottled: true }));
+    assert.equal(generateCalls.length, 1);
+    assert.equal(generateCalls[0].unthrottled, true);
+    launcher.stop();
+
+    const prev = process.env.BIZHAWK_UNTHROTTLED;
+    process.env.BIZHAWK_UNTHROTTLED = "1";
+    try {
+      const h2 = createHarness();
+      h2.launcher.start(makeBaseOpts());
+      assert.equal(h2.generateCalls.length, 1);
+      assert.equal(h2.generateCalls[0].unthrottled, true);
+
+      // Explicit unthrottled: false overrides BIZHAWK_UNTHROTTLED=1.
+      const h3 = createHarness();
+      h3.launcher.start(makeBaseOpts({ unthrottled: false }));
+      assert.equal(h3.generateCalls.length, 0);
+    } finally {
+      if (prev === undefined) delete process.env.BIZHAWK_UNTHROTTLED;
+      else process.env.BIZHAWK_UNTHROTTLED = prev;
+    }
+  });
 });

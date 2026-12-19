@@ -70,7 +70,8 @@ export const CORE_TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        count: { type: "integer", minimum: 1, default: 1, description: "Number of frames to advance (≥1, default 1). Latency scales linearly: ~16ms per frame at 60Hz. New framecount = previous framecount + count." },
+        count: { type: "integer", minimum: 1, default: 1, description: "Number of frames to advance (≥1, default 1). Latency scales linearly: ~16ms per frame at 60Hz unless fast: true or unthrottled. New framecount = previous framecount + count." },
+        fast: { type: "boolean", default: false, description: "Optional. Temporarily disable the frame-rate limiter (emu.limitframerate(false)) for this call and restore it on return/error (no-op if already unthrottled via bizhawk_speed)." },
       },
       additionalProperties: false,
     },
@@ -161,6 +162,7 @@ export const CORE_TOOLS: Tool[] = [
           description: "Optional buttons to hold each frame (array of button names or { button: boolean } map).",
         },
         player: { type: "integer", minimum: 1, description: "Optional player/controller index (>= 1) for hold_buttons." },
+        fast: { type: "boolean", default: false, description: "Optional. Temporarily disable the frame-rate limiter (emu.limitframerate(false)) while waiting and restore it on return/error (no-op if already unthrottled via bizhawk_speed)." },
       },
       additionalProperties: false,
     },
@@ -238,7 +240,9 @@ export async function handleCoreTool(
     case "bizhawk_unpause": await bh.call("unpause"); return ok("Emulation resumed");
     case "bizhawk_reset":   await bh.call("reset");   return ok("Core reset");
     case "bizhawk_frame_advance": {
-      const f = await bh.call<number>("frame_advance", { count: p.count ?? 1 });
+      const params: Record<string, unknown> = { count: p.count ?? 1 };
+      if (p.fast === true) params.fast = true;
+      const f = await bh.call<number>("frame_advance", params);
       return ok(`Advanced ${p.count ?? 1} frame(s). Framecount: ${f}`);
     }
 

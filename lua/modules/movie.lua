@@ -10,12 +10,18 @@ return function(ctx, handlers)
         if CAPS.isturbo then turbo = client.isturbo() == true end
         local fps = nil
         if CAPS.get_approx_framerate then fps = client.get_approx_framerate() end
-        return { isturbo = turbo, approx_framerate = fps }
+        return {
+            isturbo = turbo,
+            approx_framerate = fps,
+            percent = ctx.speed_state.percent,
+            frameskip = ctx.speed_state.frameskip,
+            unthrottled = ctx.speed_state.unthrottled,
+        }
     end
 
     local function cmd_set_speed(p)
-        if p.percent == nil and p.frameskip == nil then
-            error("percent or frameskip required")
+        if p.percent == nil and p.frameskip == nil and p.unthrottled == nil then
+            error("percent, frameskip, or unthrottled required")
         end
         local pct = nil
         if p.percent ~= nil then
@@ -35,9 +41,27 @@ return function(ctx, handlers)
             fs = math.floor(p.frameskip)
             if fs < 0 then fs = 0 elseif fs > 60 then fs = 60 end
         end
-        if pct ~= nil then client.speedmode(pct) end
-        if fs ~= nil then client.frameskip(fs) end
-        return { percent = pct, frameskip = fs }
+        local unth = nil
+        if p.unthrottled ~= nil then
+            if not CAPS.limitframerate then error("emu.limitframerate not available") end
+            if type(p.unthrottled) ~= "boolean" then
+                error("unthrottled must be a boolean")
+            end
+            unth = p.unthrottled
+        end
+        if pct ~= nil then
+            client.speedmode(pct)
+            ctx.speed_state.percent = pct
+        end
+        if fs ~= nil then
+            client.frameskip(fs)
+            ctx.speed_state.frameskip = fs
+        end
+        if unth ~= nil then
+            emu.limitframerate(not unth)
+            ctx.speed_state.unthrottled = unth
+        end
+        return { percent = pct, frameskip = fs, unthrottled = unth }
     end
 
     -- ── Movies ──────────────────────────────────────────────────────────────

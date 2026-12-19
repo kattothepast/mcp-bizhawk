@@ -27,33 +27,68 @@ function makeMock(handler, { address = { host: "127.0.0.1", port: 8766 }, system
   return { client, calls };
 }
 
-test("bizhawk_speed get, set (percent, frameskip), and missing-both rejection", async () => {
+test("bizhawk_speed get, set (percent, frameskip, unthrottled), and missing-all rejection", async () => {
   const { client, calls } = makeMock((method, params) => {
-    if (method === "get_speed") return { isturbo: false, approx_framerate: 60.1 };
-    if (method === "set_speed") return { percent: params.percent ?? null, frameskip: params.frameskip ?? null };
+    if (method === "get_speed") {
+      return { isturbo: false, approx_framerate: 60.1, percent: 200, frameskip: 1, unthrottled: true };
+    }
+    if (method === "set_speed") {
+      return {
+        percent: params.percent ?? null,
+        frameskip: params.frameskip ?? null,
+        unthrottled: params.unthrottled ?? null,
+      };
+    }
     throw new Error(`unexpected ${method}`);
   });
 
   const got = JSON.parse((await handleToolCall("bizhawk_speed", { action: "get" }, client)).content[0].text);
-  assert.deepEqual(got, { isturbo: false, approx_framerate: 60.1 });
+  assert.deepEqual(got, { isturbo: false, approx_framerate: 60.1, percent: 200, frameskip: 1, unthrottled: true });
 
   const setPct = JSON.parse((await handleToolCall("bizhawk_speed", { action: "set", percent: 400 }, client)).content[0].text);
-  assert.deepEqual(setPct, { percent: 400, frameskip: null });
+  assert.deepEqual(setPct, { percent: 400, frameskip: null, unthrottled: null });
 
   const setFs = JSON.parse((await handleToolCall("bizhawk_speed", { action: "set", frameskip: 3 }, client)).content[0].text);
-  assert.deepEqual(setFs, { percent: null, frameskip: 3 });
+  assert.deepEqual(setFs, { percent: null, frameskip: 3, unthrottled: null });
 
-  const setBoth = JSON.parse(
-    (await handleToolCall("bizhawk_speed", { action: "set", percent: 200, frameskip: 1 }, client)).content[0].text,
+  const setUnth = JSON.parse(
+    (await handleToolCall("bizhawk_speed", { action: "set", unthrottled: true }, client)).content[0].text,
   );
-  assert.deepEqual(setBoth, { percent: 200, frameskip: 1 });
-  assert.deepEqual(calls[3], { method: "set_speed", params: { percent: 200, frameskip: 1 } });
+  assert.deepEqual(setUnth, { percent: null, frameskip: null, unthrottled: true });
+  assert.deepEqual(calls[3], { method: "set_speed", params: { unthrottled: true } });
+
+  const setAll = JSON.parse(
+    (await handleToolCall("bizhawk_speed", { action: "set", percent: 200, frameskip: 1, unthrottled: false }, client)).content[0].text,
+  );
+  assert.deepEqual(setAll, { percent: 200, frameskip: 1, unthrottled: false });
+  assert.deepEqual(calls[4], { method: "set_speed", params: { percent: 200, frameskip: 1, unthrottled: false } });
 
   await assert.rejects(
     () => handleToolCall("bizhawk_speed", { action: "set" }, client),
-    /at least one of 'percent' or 'frameskip'/,
+    /at least one of 'percent', 'frameskip', or 'unthrottled'/,
   );
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 5);
+});
+
+test("stepping tools forward fast: true and omit fast when unset", async () => {
+  const { client, calls } = makeMock((method) => {
+    if (method === "frame_advance") return 11;
+    if (method === "play_input_sequence") return { played: 2, final_framecount: 13, observations: [] };
+    if (method === "wait_for") return { matched: true, frames_elapsed: 1, value: 1 };
+    throw new Error(`unexpected ${method}`);
+  });
+
+  await handleToolCall("bizhawk_frame_advance", { count: 10, fast: true }, client);
+  await handleToolCall("bizhawk_frame_advance", { count: 1 }, client);
+  await handleToolCall("bizhawk_play_input_sequence", { frames: [{ buttons: { A: true } }], fast: true }, client);
+  await handleToolCall("bizhawk_wait_for", { address: 0x1a, op: "changed", max_frames: 60, fast: true }, client);
+  await handleToolCall("bizhawk_wait_for", { address: 0x1a, op: "changed", max_frames: 60 }, client);
+
+  assert.deepEqual(calls[0], { method: "frame_advance", params: { count: 10, fast: true } });
+  assert.deepEqual(calls[1], { method: "frame_advance", params: { count: 1 } });
+  assert.deepEqual(calls[2].params.fast, true);
+  assert.equal(calls[3].params.fast, true);
+  assert.equal("fast" in calls[4].params, false);
 });
 
 test("bizhawk_movie status, play, stop, save, set_readonly, get_input", async () => {

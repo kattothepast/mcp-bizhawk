@@ -33,6 +33,11 @@ local json = require("json")
 -- next frame's round-trip (instead of a bare "READY").
 local pending_result = nil
 local bp_paused_during_step = false
+local speed_state = {
+    percent = nil,
+    frameskip = nil,
+    unthrottled = nil,
+}
 
 -- ── Capability detection ────────────────────────────────────────────────────
 -- BizHawk's Lua API is largely stable but a few of the higher-level helpers
@@ -52,10 +57,11 @@ end
 
 local CAPS = {
     -- emu
-    framecount   = emu and has(emu, "framecount"),
-    frameadvance = emu and has(emu, "frameadvance"),
-    yield        = emu and has(emu, "yield"),
-    getsystemid  = emu and has(emu, "getsystemid"),
+    framecount     = emu and has(emu, "framecount"),
+    frameadvance   = emu and has(emu, "frameadvance"),
+    yield          = emu and has(emu, "yield"),
+    getsystemid    = emu and has(emu, "getsystemid"),
+    limitframerate = emu and has(emu, "limitframerate"),
     -- client (BizHawk 2.11 exposes pause/unpause/ispaused on client, not emu)
     pause        = (client and has(client, "pause")) or (emu and has(emu, "pause")),
     unpause      = (client and has(client, "unpause")) or (emu and has(emu, "unpause")),
@@ -569,6 +575,8 @@ local function cmd_play_input_sequence(p)
 
     local was_paused = is_paused()
     if was_paused and CAPS.unpause then do_unpause() end
+    local temp_fast = (p.fast == true) and CAPS.limitframerate and (speed_state.unthrottled ~= true)
+    if temp_fast then emu.limitframerate(false) end
     local loop_ok, loop_err = pcall(function()
         for i, frame in ipairs(frames) do
             local buttons = (type(frame) == "table" and frame.buttons) or {}
@@ -608,6 +616,7 @@ local function cmd_play_input_sequence(p)
             end
         end
     end)
+    if temp_fast then emu.limitframerate(true) end
     if was_paused and CAPS.pause then do_pause() end
     if not loop_ok then error(loop_err, 0) end
 
@@ -631,6 +640,8 @@ local function cmd_frame_advance(p)
     local n = p.count or 1
     local was_paused = is_paused()
     if was_paused and CAPS.unpause then do_unpause() end
+    local temp_fast = (p.fast == true) and CAPS.limitframerate and (speed_state.unthrottled ~= true)
+    if temp_fast then emu.limitframerate(false) end
     local loop_ok, loop_err = pcall(function()
         for _ = 1, n do
             bp_paused_during_step = false
@@ -638,6 +649,7 @@ local function cmd_frame_advance(p)
             if bp_paused_during_step then break end
         end
     end)
+    if temp_fast then emu.limitframerate(true) end
     if was_paused and CAPS.pause then do_pause() end
     if not loop_ok then error(loop_err, 0) end
     return CAPS.framecount and emu.framecount() or nil
@@ -710,6 +722,7 @@ local ctx = {
     do_unpause            = do_unpause,
     get_bp_paused         = function() return bp_paused_during_step end,
     set_bp_paused         = function(v) bp_paused_during_step = v == true end,
+    speed_state           = speed_state,
     SEARCH_BULK_CAP       = SEARCH_BULK_CAP,
     SEARCH_LOOP_CAP       = SEARCH_LOOP_CAP,
     SEARCH_RESULT_MAX     = SEARCH_RESULT_MAX,

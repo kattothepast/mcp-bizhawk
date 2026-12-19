@@ -26,6 +26,7 @@ export interface WaitForRpcParams {
   poll_interval: number;
   hold_buttons?: Record<string, boolean>;
   player?: number;
+  fast?: boolean;
 }
 
 export interface BuildWaitForOptions {
@@ -212,6 +213,7 @@ export async function buildWaitForParams(
   if (mask !== undefined) out.mask = mask;
   if (hold_buttons !== undefined) out.hold_buttons = hold_buttons;
   if (player !== undefined) out.player = player;
+  if (p.fast === true) out.fast = true;
 
   return out;
 }
