@@ -64,8 +64,8 @@ export const CORE_TOOLS: Tool[] = [
     name: "bizhawk_frame_advance",
     description:
       "PURPOSE: Step emulation by exactly N frames (default 1) and return the new framecount. " +
-      "USAGE: Use for frame-precise input automation (combine with bizhawk_press_buttons), animation inspection, or letting the system initialize after a hard reset (RAM is mostly zero in the first ~30 frames after bizhawk_reset). For long jumps (thousands of frames) prefer bizhawk_save_state / bizhawk_load_state of a pre-prepared state — frame_advance scales linearly. Works whether emulation is currently paused or running and does NOT change the pause state. " +
-      "BEHAVIOR: Advances the game-logic clock by N frames. Each step costs roughly one real frame (~16ms at 60Hz) plus one bridge round-trip — so advancing 600 frames takes ~10 seconds wall-clock. Returns an error if the loaded core doesn't expose emu.frameadvance. " +
+      "USAGE: One-frame poke (for single-frame inspection) or short no-input step (e.g. letting RAM initialize after bizhawk_reset). Pass `fast: true` for multi-frame steps to unthrottle temporarily. For button holds, scripted inputs, or waiting on a memory/state condition, use bizhawk_play_input_sequence or bizhawk_wait_for with `fast: true` instead of looping bizhawk_press_buttons + bizhawk_frame_advance. For long jumps, prefer bizhawk_mem_state or bizhawk_load_state of a saved state. Works whether emulation is currently paused or running and does NOT change the pause state. " +
+      "BEHAVIOR: Advances the game-logic clock by N frames. Each step costs roughly one real frame (~16ms at 60Hz) plus one bridge round-trip unless `fast: true` or unthrottled — so advancing 600 throttled frames takes ~10 seconds wall-clock. Returns an error if the loaded core doesn't expose emu.frameadvance. " +
       "RETURNS: Single line 'Advanced N frame(s). Framecount: NEW_COUNT'.",
     inputSchema: {
       type: "object",

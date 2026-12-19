@@ -1,7 +1,8 @@
 # lua/
 
-Emulator-side scripts that run **inside BizHawk** via Tools → Lua Console →
-Open Script.
+Emulator-side scripts that run **inside BizHawk** (loaded automatically by
+`bizhawk_launch`, via `--lua=lua/bridge.lua`, or manually via Tools → Lua
+Console → Open Script).
 
 ## Files
 
@@ -14,11 +15,13 @@ Open Script.
 
 ## Loading
 
-BizHawk must be launched with socket flags so the Lua client knows where to dial:
-
-```
-EmuHawk.exe --socket_ip=127.0.0.1 --socket_port=8766 <rom>
-```
-
-Then **Tools → Lua Console → Open Script** → `bridge.lua`. Look for the
-`frame loop active` line in BizHawk's Lua console.
+- **Managed launch (recommended):** Calling `bizhawk_launch` passes the socket
+  flags and loads `lua/bridge.lua` automatically.
+- **Manual CLI launch:** Pass the socket flags and `--lua=lua/bridge.lua`
+  directly:
+  ```
+  EmuHawk.exe --socket_ip=127.0.0.1 --socket_port=8766 --lua=lua/bridge.lua <rom>
+  ```
+- **Manual UI fallback:** If you omit `--lua`, open **Tools → Lua Console →
+  Open Script** → `bridge.lua` after launching with the socket flags. Look for
+  the `frame loop active` line in BizHawk's Lua console.

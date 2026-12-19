@@ -12,16 +12,17 @@ The big BizHawk superpower: **the same tools work across every system its cores 
 
 > "I'm playing Super Metroid. Samus has 99 missiles. I want to find which WRAM address holds the missile counter. Fire one missile so it drops to 98, then find the address."
 
-The classic two-snapshot diff. SNES WRAM is 128 KiB so it fits in 32 `read_range` calls of 4096 bytes each — but realistically the missile counter is in the first 8 KiB of game-state RAM, so start there.
+Use `bizhawk_memory_snapshot` to keep the diff inside Lua instead of dumping raw RAM into context:
 
 ```
-1. bizhawk_read_range(address=0x0000, length=4096, domain="WRAM")    # snapshot A
+1. bizhawk_memory_snapshot(action="save", name="before_shot", domain="WRAM")
 2. <user fires a missile>
-3. bizhawk_read_range(address=0x0000, length=4096, domain="WRAM")    # snapshot B
-4. <Claude diffs A vs B for u8/u16/u32 that went 99 → 98>
+3. bizhawk_memory_snapshot(action="diff", name="before_shot", mode="decreased", max_results=50)
+4. <inspect the returned entries for a byte/word that went 99 → 98>
+5. bizhawk_memory_snapshot(action="delete", name="before_shot")
 ```
 
-For Super Metroid specifically, `0x09C6` (WRAM) is the missile counter. The diff approach finds it in seconds with no manual reverse engineering.
+For Super Metroid specifically, `0x09C6` (WRAM) is the missile counter. If there are still too many candidates, narrow with a sub-range (`start`/`length`) or repeat the diff after firing a second missile.
 
 ---
 
@@ -70,19 +71,19 @@ Or use `bizhawk_read_range` for raw bytes and decode endianness manually — use
 
 > "On NES Super Mario Bros: hold Right for 60 frames, then jump (A) for 8 frames, while still holding Right."
 
-BizHawk's `joypad.set` sets state for **one frame** — so to hold a button across N frames you call `bizhawk_press_buttons` and then `bizhawk_frame_advance(count=N)` while it's held, repeating each frame the press needs to remain. The cleanest pattern is to interleave:
+Batch the entire sequence in one `bizhawk_play_input_sequence` call with `fast: true` instead of looping `bizhawk_press_buttons` + `bizhawk_frame_advance(1)`:
 
 ```
-for _ in 1..60:
-    bizhawk_press_buttons(buttons={"Right": true})
-    bizhawk_frame_advance(count=1)
-
-for _ in 1..8:
-    bizhawk_press_buttons(buttons={"Right": true, "A": true})
-    bizhawk_frame_advance(count=1)
+bizhawk_play_input_sequence(
+    frames=[
+        *[{"buttons": {"Right": true}} for _ in 1..60],
+        *[{"buttons": {"Right": true, "A": true}} for _ in 1..8],
+    ],
+    fast=true,
+)
 ```
 
-Per-call latency is ~one frame each (it's how the bridge works), so this is real-time-ish but not faster-than-realtime. For TAS-style frame-perfect input over thousands of frames you'd want BizHawk's native TAStudio instead — this MCP surface is for interactive exploration, not movie creation.
+Only add `screenshot_every` if you need periodic visual confirmation; omit it by default. When you want to hold a button until a memory condition changes (rather than for a fixed frame count), use `bizhawk_wait_for` with `hold_buttons` and `fast: true` — e.g. `bizhawk_wait_for(address=0x0086, domain="RAM", op="changed", hold_buttons=["Right"], max_frames=300, fast=true)`.
 
 ---
 
@@ -90,16 +91,18 @@ Per-call latency is ~one frame each (it's how the bridge works), so this is real
 
 > "Save state, try this risky write, screenshot the result. If it crashed the game, reload."
 
+Use `bizhawk_mem_state` for instant in-RAM rollback (no disk I/O):
+
 ```
-bizhawk_save_state(path="C:/temp/before.State")
+bizhawk_mem_state(action="save", name="before")
 bizhawk_write32(address=0x...., value=0xDEADBEEF, domain="WRAM")
-bizhawk_frame_advance(count=10)
-bizhawk_screenshot(path="C:/temp/after.png")
-# if Claude inspects the screenshot and decides things look bad:
-bizhawk_load_state(path="C:/temp/before.State")
+bizhawk_frame_advance(count=10, fast=true)
+bizhawk_screenshot()   # only when you need visual confirmation
+# if things look bad:
+bizhawk_mem_state(action="load", name="before")
 ```
 
-BizHawk's savestates are path-based (not slot-based like mGBA's). The state file captures the entire emulator state — RAM, registers, mapper state, sound chip state — so reloading is a true rewind.
+In-memory states are cleared on ROM load or Lua script reload; use path-based `bizhawk_save_state` / `bizhawk_load_state` only when you need to persist a state across restarts or share it.
 
 ---
 

@@ -42,6 +42,7 @@
           }
         },
         { "name": "submodule", "domain": "WRAM", "address": 17, "width": "u8", "hex": true },
+        { "name": "brightness", "domain": "WRAM", "address": 19, "width": "u8", "hex": true },
         { "name": "frame_counter", "domain": "WRAM", "address": 26, "width": "u8" },
         { "name": "indoors", "domain": "WRAM", "address": 27, "width": "u8", "enum": { "0": "Outdoors", "1": "Indoors" } },
         { "name": "overworld_area", "domain": "WRAM", "address": 138, "width": "u8", "hex": true },
